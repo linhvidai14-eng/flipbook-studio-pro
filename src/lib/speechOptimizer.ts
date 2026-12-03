@@ -1,0 +1,310 @@
+export type ExpressionPreset =
+  | 'conversational' // Trò chuyện tự nhiên, nhấn nhả & cười nhẹ
+  | 'storytelling'   // Kể chuyện truyền cảm, ngắt nghỉ sâu lắng
+  | 'review'         // Review / Thuyết trình sôi nổi, cuốn hút
+  | 'news';          // Biên tập viên chuyên nghiệp, dứt khoát
+
+export interface SpeechBeat {
+  text: string;
+  emotion: 'normal' | 'excited' | 'emphasis' | 'soft' | 'question' | 'chuckle';
+  rateMultiplier: number; // e.g., 0.92 .. 1.14
+  pitchDeltaHz: number;   // e.g., -10 .. +16
+  pauseAfterMs: number;   // natural breath pause after beat
+  addChuckleCue?: boolean;
+}
+
+export const EXPRESSION_PRESETS: Array<{
+  id: ExpressionPreset;
+  label: string;
+  desc: string;
+}> = [
+  {
+    id: 'conversational',
+    label: 'Trò chuyện tự nhiên & dí dỏm',
+    desc: 'Ngắt nghỉ như nói chuyện thật, có nhấn nhả, câu gợi mở và [cười nhẹ]',
+  },
+  {
+    id: 'storytelling',
+    label: 'Kể chuyện truyền cảm',
+    desc: 'Giàu cảm xúc, khoảng lặng sâu lắng, lên xuống nhịp điệu như sách nói',
+  },
+  {
+    id: 'review',
+    label: 'Review / Thuyết trình cuốn hút',
+    desc: 'Nhịp nhanh năng lượng, nhấn mạnh điểm nổi bật, cuốn người nghe ngay từ đầu',
+  },
+  {
+    id: 'news',
+    label: 'Phát thanh viên chuẩn mực',
+    desc: 'Gọn câu, chuẩn hóa ký hiệu viết tắt, ngắt nhịp mạch lạc dứt khoát',
+  },
+];
+
+// Normalize dry PDF symbols/abbreviations into natural spoken Vietnamese
+function normalizeSpokenVietnamese(raw: string): string {
+  return raw
+    .replace(/\r\n/g, '\n')
+    .replace(/[•▪▪●■◆►]/g, '')
+    .replace(/^\s*[-*]\s+/gm, '')
+    .replace(/(\d+)\s*%/g, '$1 phần trăm')
+    .replace(/(\d+)\s*[-–—]\s*(\d+)/g, 'từ $1 đến $2')
+    .replace(/\s*&\s*/g, ' và ')
+    .replace(/\bTP\.?\s*HCM\b/gi, 'Thành phố Hồ Chí Minh')
+    .replace(/\bVD\s*:/gi, 'Ví dụ như, ')
+    .replace(/\bHSNL\b/g, 'Hồ sơ năng lực')
+    .replace(/\bAI\b/g, 'Ây Ai')
+    .replace(/\bPDF\b/g, 'Pê Đê Ép')
+    .replace(/\bHTML\b/g, 'Hát Tê Mờ Lờ')
+    .replace(/\bPPTX\b/g, 'Pao ơ Poi')
+    .replace(/\bDOCX\b/g, 'Quất')
+    .replace(/\bCPU\b/g, 'Xê Pê U')
+    .replace(/\bGPU\b/g, 'Gờ Pê U')
+    .replace(/\s*\/\s*/g, ' hoặc ')
+    .replace(/\(([^)]{2,60})\)/g, ', tức là $1,')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Break overly long sentences cleanly so the neural voice breathes like a human speaker
+function addNaturalBreathPauses(sentence: string): string {
+  const words = sentence.split(/\s+/);
+  if (words.length <= 16) return sentence;
+
+  // Insert natural speaking pauses before Vietnamese conjunctions
+  return sentence.replace(
+    /\s+(nhưng|tuy nhiên|vì vậy|do đó|đặc biệt|ngoài ra|bên cạnh đó|đồng thời|giúp cho|mà còn|thay vì)\s+/gi,
+    ', $1 '
+  );
+}
+
+// Free Offline Vietnamese Expressive Speech Optimizer (zero API key needed!)
+function optimizeVietnameseOffline(
+  rawText: string,
+  preset: ExpressionPreset
+): string {
+  const normalized = normalizeSpokenVietnamese(rawText);
+  if (!normalized) return '';
+
+  const sentences = normalized
+    .split(/(?<=[.!?…])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+
+  if (sentences.length === 0) return normalized;
+
+  const out: string[] = [];
+
+  // Expressive opening hook based on preset
+  if (preset === 'conversational') {
+    out.push('[hào hứng] Này, bạn có biết điều thú vị này không? [nghỉ]');
+  } else if (preset === 'review') {
+    out.push('[hào hứng] Hãy cùng khám phá ngay điểm đặc biệt nhất sau đây nhé! [nghỉ]');
+  } else if (preset === 'storytelling') {
+    out.push('[trầm lắng] Hãy thả lỏng một chút và cùng lắng nghe nhé... [nghỉ]');
+  }
+
+  sentences.forEach((sent, idx) => {
+    let s = addNaturalBreathPauses(sent);
+    const hasEndPunct = /[.!?…]$/.test(s);
+    if (!hasEndPunct) s += '.';
+
+    const isImportant =
+      /(quan trọng|đặc biệt|cốt lõi|tuyệt vời|mạnh mẽ|miễn phí|tối ưu|nhanh chóng|bảo mật|chuyên nghiệp|nổi bật|kết luận|tóm lại)/i.test(
+        s
+      );
+    const isLightMoment =
+      /(thú vị|dễ dàng|chỉ cần|ngay lập tức|tự động|nhẹ nhàng|tiện lợi|vui|mượt mà)/i.test(
+        s
+      );
+
+    if (preset === 'conversational') {
+      if (idx === 0) {
+        out.push(`[nhấn mạnh] ${s}`);
+      } else if (isLightMoment && idx % 2 === 1) {
+        out.push(`[cười nhẹ] Nghe thật gọn gàng phải không? ${s}`);
+      } else if (isImportant) {
+        out.push(`[nhấn mạnh] Điều đáng chú ý là, ${s.charAt(0).toLowerCase()}${s.slice(1)}`);
+      } else if (idx === sentences.length - 1) {
+        out.push(`[hào hứng] Và cuối cùng nhé... ${s.replace(/\.$/, '!')}`);
+      } else {
+        out.push(`${s} [nghỉ]`);
+      }
+    } else if (preset === 'storytelling') {
+      if (idx === 0 || idx === sentences.length - 1) {
+        out.push(`[trầm lắng] ${s.replace(/\.$/, '...')} [nghỉ]`);
+      } else if (isImportant) {
+        out.push(`[nhấn mạnh] ${s} [nghỉ]`);
+      } else {
+        out.push(`${s} [nghỉ]`);
+      }
+    } else if (preset === 'review') {
+      if (idx === 0 || isImportant) {
+        out.push(`[hào hứng] ${s.replace(/\.$/, '!')}`);
+      } else if (isLightMoment) {
+        out.push(`[cười nhẹ] Quá tiện luôn! ${s}`);
+      } else {
+        out.push(`[nhấn mạnh] ${s}`);
+      }
+    } else {
+      // News / Crisp anchor style
+      out.push(isImportant ? `[nhấn mạnh] ${s}` : s);
+    }
+  });
+
+  return out.join('\n');
+}
+
+// Optimize text for ultra-natural expressive human speech (uses Gemini AI if key provided, otherwise smart Vietnamese optimizer!)
+export async function optimizeTextForExpressiveSpeech(params: {
+  text: string;
+  preset: ExpressionPreset;
+  langCode: string;
+  geminiApiKey?: string;
+}): Promise<{ optimizedText: string; usedAi: boolean }> {
+  const { text, preset, langCode, geminiApiKey } = params;
+  const clean = text.trim();
+  if (!clean) return { optimizedText: '', usedAi: false };
+
+  if (geminiApiKey?.trim()) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
+      geminiApiKey.trim()
+    )}`;
+    const presetDesc =
+      EXPRESSION_PRESETS.find((p) => p.id === preset)?.desc || preset;
+
+    const prompt = `Bạn là đạo diễn giọng đọc (Voice Director) hàng đầu cho tiếng Việt & đa ngôn ngữ.
+Hãy viết lại đoạn văn bản dưới đây để khi đưa vào máy đọc AI (TTS) sẽ nghe TỰ NHIÊN, CÓ HỒN, NHẤN NHẢ, NGẮT NGHỈ NHƯ NGƯỜI THẬT NÓI CHUYỆN (không khô khan, không đọc đều đều).
+
+Phong cách mong muốn: ${presetDesc}
+Ngôn ngữ: ${langCode === 'vi' ? 'Tiếng Việt chuẩn văn nói tự nhiên' : langCode}
+
+Quy tắc bắt buộc:
+1. Chuyển văn viết khô cứng thành văn nói mượt mà, ngắn gọn từng nhịp thở; phiên âm tự nhiên các từ viết tắt/ký hiệu (% -> phần trăm, & -> và...).
+2. Chèn khéo léo các thẻ chỉ đạo cảm xúc sau đây ở đầu câu phù hợp (tối đa 1 thẻ mỗi câu):
+   - [hào hứng] cho câu mở đầu hoặc điểm thú vị
+   - [nhấn mạnh] cho ý chính quan trọng
+   - [trầm lắng] cho câu lắng đọng, suy tư
+   - [cười nhẹ] cho câu vui vẻ, thân thiện, dí dỏm
+   - [nghỉ] ở cuối câu cần khoảng lặng hít thở
+3. KHÔNG dùng dấu markdown (*, #, **), KHÔNG giải thích thêm — chỉ trả về trực tiếp kịch bản đọc đã tối ưu.
+
+Văn bản gốc:
+${clean.slice(0, 6000)}`;
+
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: { temperature: 0.65 },
+        }),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
+        const reply = json.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+        if (reply) {
+          return { optimizedText: reply, usedAi: true };
+        }
+      }
+    } catch {
+      // Fall through cleanly to offline optimizer
+    }
+  }
+
+  return {
+    optimizedText: optimizeVietnameseOffline(clean, preset),
+    usedAi: false,
+  };
+}
+
+// Parse an expressive script with inline tags ([hào hứng], [nhấn mạnh], [trầm lắng], [cười nhẹ], [nghỉ])
+// into dynamic sentence-by-sentence SpeechBeats so prosody varies naturally like a real human!
+export function parseExpressiveBeats(text: string): SpeechBeat[] {
+  const lines = text
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const beats: SpeechBeat[] = [];
+
+  for (const line of lines) {
+    // Further split long lines without tags into sentence beats so questions/exclamations get distinct inflection
+    const subParts = line.split(/(?<=[.!?…])\s+(?=\[|[A-ZÀ-Ỹ])/u);
+    for (const rawPart of subParts) {
+      let part = rawPart.trim();
+      if (!part) continue;
+
+      let emotion: SpeechBeat['emotion'] = 'normal';
+      let rateMultiplier = 1.0;
+      let pitchDeltaHz = 0;
+      let pauseAfterMs = 190;
+      let addChuckleCue = false;
+
+      if (/\[hào hứng\]/i.test(part)) {
+        emotion = 'excited';
+        rateMultiplier = 1.09;
+        pitchDeltaHz = 12;
+        pauseAfterMs = 220;
+      } else if (/\[nhấn mạnh\]/i.test(part)) {
+        emotion = 'emphasis';
+        rateMultiplier = 0.97;
+        pitchDeltaHz = 6;
+        pauseAfterMs = 260;
+      } else if (/\[trầm lắng\]/i.test(part)) {
+        emotion = 'soft';
+        rateMultiplier = 0.91;
+        pitchDeltaHz = -10;
+        pauseAfterMs = 340;
+      } else if (/\[cười nhẹ\]/i.test(part)) {
+        emotion = 'chuckle';
+        rateMultiplier = 1.06;
+        pitchDeltaHz = 10;
+        pauseAfterMs = 240;
+        addChuckleCue = true;
+      }
+
+      if (/\[nghỉ\]/i.test(part)) {
+        pauseAfterMs = Math.max(pauseAfterMs, 380);
+      }
+
+      // Strip all control tags before sending text to TTS engine
+      part = part
+        .replace(/\[(hào hứng|nhấn mạnh|trầm lắng|cười nhẹ|nghỉ)\]/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      if (!part) continue;
+
+      // Automatic punctuation-driven dynamic prosody (prevents flat monotone even on unoptimized text!)
+      if (part.endsWith('?')) {
+        if (emotion === 'normal') emotion = 'question';
+        pitchDeltaHz += 7;
+        rateMultiplier *= 1.03;
+        pauseAfterMs = Math.max(pauseAfterMs, 280);
+      } else if (part.endsWith('!')) {
+        if (emotion === 'normal') emotion = 'excited';
+        pitchDeltaHz += 8;
+        rateMultiplier *= 1.05;
+        pauseAfterMs = Math.max(pauseAfterMs, 240);
+      } else if (part.endsWith('...') || part.endsWith('…')) {
+        pitchDeltaHz -= 4;
+        rateMultiplier *= 0.95;
+        pauseAfterMs = Math.max(pauseAfterMs, 380);
+      }
+
+      beats.push({
+        text: part,
+        emotion,
+        rateMultiplier,
+        pitchDeltaHz,
+        pauseAfterMs,
+        addChuckleCue,
+      });
+    }
+  }
+
+  return beats;
+}

@@ -1,0 +1,694 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeftRight,
+  BookOpen,
+  Clock,
+  ExternalLink,
+  FileCheck2,
+  GitBranch,
+  Headphones,
+  Languages,
+  Minimize2,
+  PenTool,
+  Sparkles,
+  Upload,
+  X,
+} from 'lucide-react';
+import type {
+  ActiveTab,
+  BookDocument,
+  BookPage,
+  FlipbookSettings,
+  HistoryEntryMeta,
+} from './types';
+import {
+  formatBytes,
+  generateSampleBook,
+  loadImagesToBook,
+  loadPdfToBook,
+  loadTextDocumentToBook,
+} from './lib/pdfEngine';
+import { loadPptxToBook } from './lib/pptxEngine';
+import {
+  clearAllHistory,
+  deleteHistoryItem,
+  listHistoryMeta,
+  loadBookFromHistory,
+  renameHistoryItem,
+  saveBookToHistory,
+  togglePinHistory,
+} from './lib/historyStore';
+import { FlipbookStudio } from './components/FlipbookStudio';
+import { WorkHistory } from './components/WorkHistory';
+import { PdfCompressor } from './components/PdfCompressor';
+import { PdfEditor } from './components/PdfEditor';
+import { VisualTranslator } from './components/VisualTranslator';
+import { VoiceStudio } from './components/VoiceStudio';
+import { ContentSummarizer } from './components/ContentSummarizer';
+import { FormatConverter } from './components/FormatConverter';
+
+const GITHUB_REPOS = [
+  {
+    name: 'mozilla/pdf.js',
+    stars: '54.2k+ ★',
+    role: 'Kết xuất trang PDF độ phân giải cao, trích xuất lớp văn bản & mục lục',
+    url: 'https://github.com/mozilla/pdf.js',
+  },
+  {
+    name: 'Hopding/pdf-lib',
+    stars: '8.7k+ ★',
+    role: 'Tạo mới, ghép, tách, xoay trang & nén cấu trúc PDF Object Streams',
+    url: 'https://github.com/Hopding/pdf-lib',
+  },
+  {
+    name: 'Nodlik/StPageFlip',
+    stars: '760+ ★',
+    role: 'Động cơ vật lý uốn cong mép giấy, mở 2 trang đối xứng & xuất HTML ngoại tuyến',
+    url: 'https://github.com/Nodlik/StPageFlip',
+  },
+  {
+    name: 'Stuk/jszip',
+    stars: '10.5k+ ★',
+    role: 'Giải nén PowerPoint (.pptx), đóng gói chuỗi ảnh & bộ Web Flipbook (.zip)',
+    url: 'https://github.com/Stuk/jszip',
+  },
+  {
+    name: 'dolanmiu/docx & mammoth.js',
+    stars: '11.2k+ ★',
+    role: 'Chuyển đổi hai chiều giữa PDF/Sách Lật Trang và Microsoft Word (.docx)',
+    url: 'https://github.com/dolanmiu/docx',
+  },
+  {
+    name: 'rany2/edge-tts (msedge-tts)',
+    stars: '8.5k+ ★',
+    role: 'Tổng hợp giọng đọc AI Neural đa ngôn ngữ (Nam/Nữ) miễn phí kết hợp Google TTS',
+    url: 'https://github.com/rany2/edge-tts',
+  },
+  {
+    name: 'naptha/tesseract.js',
+    stars: '36.5k+ ★',
+    role: 'Nhận diện OCR tọa độ văn bản trên ảnh & PDF scan để dịch đè khớp vị trí',
+    url: 'https://github.com/naptha/tesseract.js',
+  },
+  {
+    name: 'markedjs/marked',
+    stars: '35k+ ★',
+    role: 'Phân tích tài liệu Markdown sang trang sách in chuyên nghiệp',
+    url: 'https://github.com/markedjs/marked',
+  },
+];
+
+export function App() {
+  const globalUploadRef = useRef<HTMLInputElement>(null);
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('flipbook');
+  const [doc, setDoc] = useState<BookDocument | null>(null);
+  const [historyItems, setHistoryItems] = useState<HistoryEntryMeta[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
+  const [loadingState, setLoadingState] = useState<{
+    percent: number;
+    label: string;
+  } | null>(null);
+  const [errorToast, setErrorToast] = useState<string | null>(null);
+  const [showCreditsModal, setShowCreditsModal] = useState(false);
+  const [voiceLaunch, setVoiceLaunch] = useState<{
+    mode: 'reader' | 'podcast';
+    source: 'doc' | 'summary' | 'custom';
+  }>({ mode: 'reader', source: 'doc' });
+  const [jumpToPageRequest, setJumpToPageRequest] = useState<{
+    index: number;
+    nonce: number;
+  } | null>(null);
+
+  const [flipSettings, setFlipSettings] = useState<FlipbookSettings>({
+    style: 'book-hard',
+    spreadMode: 'double',
+    fitMode: 'fit-screen',
+    showCover: true,
+    flippingTime: 750,
+    maxShadowOpacity: 0.55,
+    soundEnabled: true,
+    deskTheme: 'dark',
+    autoFlip: false,
+    autoFlipSeconds: 4,
+    showPageNumbers: true,
+  });
+
+  // Load saved work history from IndexedDB on startup
+  const refreshHistory = async () => {
+    const items = await listHistoryMeta();
+    setHistoryItems(items);
+  };
+
+  useEffect(() => {
+    refreshHistory();
+  }, []);
+
+  const commitDocument = async (loadedDoc: BookDocument, switchToFlipbook = true) => {
+    setDoc(loadedDoc);
+    if (switchToFlipbook) setActiveTab('flipbook');
+    try {
+      await saveBookToHistory(loadedDoc, flipSettings.style);
+      await refreshHistory();
+    } catch {
+      // Non-fatal if browser storage quota is exceeded
+    }
+  };
+
+  const handleFilesUpload = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
+    setErrorToast(null);
+    setLoadingState({ percent: 5, label: 'Đang đọc tài liệu tải lên...' });
+
+    try {
+      const pdfFile = files.find((f) => f.name.toLowerCase().endsWith('.pdf'));
+      const pptxFile = files.find((f) => f.name.toLowerCase().endsWith('.pptx'));
+      const imageFiles = files.filter((f) => f.type.startsWith('image/'));
+      const textDocFile = files.find((f) =>
+        /\.(docx|md|markdown|txt)$/i.test(f.name)
+      );
+
+      let loadedDoc: BookDocument;
+      if (pdfFile) {
+        loadedDoc = await loadPdfToBook(pdfFile, (percent, label) =>
+          setLoadingState({ percent, label })
+        );
+      } else if (pptxFile) {
+        loadedDoc = await loadPptxToBook(pptxFile, (percent, label) =>
+          setLoadingState({ percent, label })
+        );
+      } else if (imageFiles.length > 0) {
+        loadedDoc = await loadImagesToBook(imageFiles, (percent, label) =>
+          setLoadingState({ percent, label })
+        );
+      } else if (textDocFile) {
+        loadedDoc = await loadTextDocumentToBook(textDocFile, (percent, label) =>
+          setLoadingState({ percent, label })
+        );
+      } else {
+        throw new Error(
+          'Định dạng chưa được hỗ trợ. Vui lòng chọn PDF, PowerPoint (.pptx), ảnh (JPG/PNG/WebP), Word (.docx), Markdown (.md) hoặc TXT.'
+        );
+      }
+
+      await commitDocument(loadedDoc, true);
+    } catch (err) {
+      setErrorToast(
+        err instanceof Error ? err.message : 'Không thể xử lý tệp tải lên.'
+      );
+    } finally {
+      setLoadingState(null);
+    }
+  };
+
+  const handleLoadSample = async () => {
+    setErrorToast(null);
+    setLoadingState({ percent: 35, label: 'Đang dựng ấn phẩm mẫu 8 trang...' });
+    try {
+      const sample = await generateSampleBook();
+      await commitDocument(sample, true);
+    } catch (err) {
+      setErrorToast(
+        err instanceof Error ? err.message : 'Không thể tạo sách mẫu.'
+      );
+    } finally {
+      setLoadingState(null);
+    }
+  };
+
+  const handleOpenFromHistory = async (id: string) => {
+    setErrorToast(null);
+    setLoadingState({ percent: 45, label: 'Đang mở nhanh từ lịch sử làm việc...' });
+    try {
+      const saved = await loadBookFromHistory(id);
+      if (!saved) {
+        setErrorToast('Không tìm thấy dữ liệu tệp trong bộ nhớ cục bộ.');
+        return;
+      }
+      setDoc(saved);
+      setActiveTab('flipbook');
+      await refreshHistory();
+    } catch (err) {
+      setErrorToast(
+        err instanceof Error ? err.message : 'Lỗi khi mở tệp từ lịch sử.'
+      );
+    } finally {
+      setLoadingState(null);
+    }
+  };
+
+  const handleTogglePinHistory = async (id: string) => {
+    await togglePinHistory(id);
+    await refreshHistory();
+  };
+
+  const handleRenameHistory = async (id: string, newTitle: string) => {
+    await renameHistoryItem(id, newTitle);
+    if (doc?.id === id) {
+      setDoc({ ...doc, title: newTitle });
+    }
+    await refreshHistory();
+  };
+
+  const handleDeleteHistory = async (id: string) => {
+    await deleteHistoryItem(id);
+    await refreshHistory();
+  };
+
+  const handleClearHistory = async () => {
+    await clearAllHistory();
+    setHistoryItems([]);
+  };
+
+  const handleOpenCompressedInFlipbook = async (bytes: Uint8Array, name: string) => {
+    setLoadingState({ percent: 15, label: 'Đang mở bản PDF nén trong Sách Lật Trang...' });
+    try {
+      const loaded = await loadPdfToBook({ bytes, name }, (percent, label) =>
+        setLoadingState({ percent, label })
+      );
+      await commitDocument(loaded, true);
+    } finally {
+      setLoadingState(null);
+    }
+  };
+
+  const handleApplyEditedDoc = async (updatedPages: BookPage[], pdfBytes: Uint8Array) => {
+    if (!doc) return;
+    const nextDoc: BookDocument = {
+      ...doc,
+      pages: updatedPages,
+      pdfBytes,
+      fileSize: pdfBytes.byteLength,
+    };
+    await commitDocument(nextDoc, true);
+  };
+
+  const navItems: Array<{
+    id: ActiveTab;
+    label: string;
+    shortDesc: string;
+    icon: React.ComponentType<{ className?: string }>;
+    accent: string;
+    badge?: number;
+  }> = [
+    {
+      id: 'flipbook',
+      label: 'Sách Lật Trang',
+      shortDesc: '2 trang, Fit & Xuất HTML',
+      icon: BookOpen,
+      accent: 'text-amber-400',
+    },
+    {
+      id: 'history',
+      label: 'Lịch Sử Làm Việc',
+      shortDesc: 'Mở nhanh tệp đã lưu',
+      icon: Clock,
+      accent: 'text-orange-400',
+      badge: historyItems.length > 0 ? historyItems.length : undefined,
+    },
+    {
+      id: 'compressor',
+      label: 'Giảm Dung Lượng',
+      shortDesc: 'Nén tối ưu PDF',
+      icon: Minimize2,
+      accent: 'text-emerald-400',
+    },
+    {
+      id: 'editor',
+      label: 'Chỉnh Sửa PDF',
+      shortDesc: 'Sửa chữ, Mosaic, ghép',
+      icon: PenTool,
+      accent: 'text-violet-400',
+    },
+    {
+      id: 'translator',
+      label: 'Dịch PDF & Ảnh',
+      shortDesc: 'Dịch đè khớp vị trí',
+      icon: Languages,
+      accent: 'text-sky-400',
+    },
+    {
+      id: 'voice',
+      label: 'Đọc & Podcast AI',
+      shortDesc: 'Giọng Nam/Nữ, tải audio',
+      icon: Headphones,
+      accent: 'text-rose-400',
+    },
+    {
+      id: 'summarizer',
+      label: 'Tóm Tắt Nội Dung',
+      shortDesc: 'Phân tích & AI',
+      icon: Sparkles,
+      accent: 'text-indigo-400',
+    },
+    {
+      id: 'converter',
+      label: 'Chuyển Định Dạng',
+      shortDesc: 'PPTX, Ảnh, Word, HTML',
+      icon: ArrowLeftRight,
+      accent: 'text-cyan-400',
+    },
+  ];
+
+  return (
+    <div
+      className="relative flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setIsDragging(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDragging(false);
+        if (e.dataTransfer.files?.length) {
+          handleFilesUpload(e.dataTransfer.files);
+        }
+      }}
+    >
+      {/* Left Navigation Sidebar */}
+      <aside className="flex w-20 shrink-0 flex-col border-r border-slate-800/90 bg-slate-900/95 lg:w-64">
+        {/* Brand */}
+        <div className="flex items-center gap-3 border-b border-slate-800/80 px-3.5 py-4 lg:px-5">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-amber-400 via-amber-500 to-orange-600 font-serif-display text-lg font-bold text-slate-950 shadow-lg shadow-amber-500/20">
+            F
+          </div>
+          <div className="hidden min-w-0 lg:block">
+            <h1 className="truncate text-sm font-bold tracking-tight text-white">
+              FlipBook Studio Pro
+            </h1>
+            <p className="truncate text-[11px] text-amber-400/90">
+              PDF • PPTX • Book Suite
+            </p>
+          </div>
+        </div>
+
+        {/* Quick Upload Button */}
+        <div className="p-3 lg:px-4">
+          <button
+            onClick={() => globalUploadRef.current?.click()}
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 px-3 py-2.5 text-xs font-bold text-slate-950 shadow-lg shadow-amber-500/15 transition hover:brightness-110"
+            title="Tải PDF, PowerPoint (.pptx), Ảnh, Word hoặc Markdown"
+          >
+            <Upload className="h-4 w-4 shrink-0" />
+            <span className="hidden lg:inline">Tải PDF / PPTX / Ảnh</span>
+          </button>
+          <input
+            ref={globalUploadRef}
+            type="file"
+            multiple
+            accept=".pdf,.pptx,image/*,.docx,.md,.markdown,.txt"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files?.length) handleFilesUpload(e.target.files);
+              e.target.value = '';
+            }}
+          />
+        </div>
+
+        {/* Navigation Links */}
+        <nav className="flex-1 space-y-1 overflow-y-auto px-2 py-1 lg:px-3">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setActiveTab(item.id)}
+                className={`group flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition ${
+                  active
+                    ? 'border border-slate-700/80 bg-slate-800/90 text-white shadow-sm'
+                    : 'border border-transparent text-slate-400 hover:bg-slate-800/40 hover:text-slate-200'
+                }`}
+                title={item.label}
+              >
+                <Icon
+                  className={`h-5 w-5 shrink-0 ${
+                    active ? item.accent : 'text-slate-500 group-hover:text-slate-300'
+                  }`}
+                />
+                <div className="hidden min-w-0 flex-1 lg:block">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="truncate text-xs font-semibold">{item.label}</p>
+                    {item.badge !== undefined && (
+                      <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                        {item.badge}
+                      </span>
+                    )}
+                  </div>
+                  <p className="truncate text-[10px] text-slate-500">{item.shortDesc}</p>
+                </div>
+              </button>
+            );
+          })}
+
+          {/* Sidebar Quick Recent Files */}
+          {historyItems.length > 0 && (
+            <div className="hidden pt-3 lg:block">
+              <p className="px-2 pb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                Mở nhanh gần đây
+              </p>
+              <div className="space-y-1">
+                {historyItems.slice(0, 3).map((item) => (
+                  <button
+                    key={item.id}
+                    onClick={() => handleOpenFromHistory(item.id)}
+                    className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] transition ${
+                      doc?.id === item.id
+                        ? 'bg-amber-500/15 text-amber-300'
+                        : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+                    }`}
+                    title={`Mở nhanh: ${item.title}`}
+                  >
+                    <span className="shrink-0 rounded bg-slate-800 px-1 py-0.5 text-[9px] font-bold uppercase text-slate-300">
+                      {item.sourceType}
+                    </span>
+                    <span className="truncate">{item.title}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </nav>
+
+        {/* Active Document Card + GitHub Stack Info */}
+        <div className="space-y-2.5 border-t border-slate-800/80 p-3">
+          {doc ? (
+            <div className="hidden rounded-xl border border-slate-800 bg-slate-950/70 p-2.5 lg:block">
+              <div className="flex items-center gap-2 text-[11px] font-semibold text-emerald-400">
+                <FileCheck2 className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{doc.title}</span>
+              </div>
+              <p className="mt-1 text-[10px] text-slate-500">
+                {doc.pages.length} trang • {formatBytes(doc.fileSize)}
+              </p>
+            </div>
+          ) : (
+            <button
+              onClick={handleLoadSample}
+              className="hidden w-full items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800/60 py-2 text-[11px] font-medium text-amber-300 transition hover:border-amber-400/50 lg:flex"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Mở Sách Mẫu 8 Trang
+            </button>
+          )}
+
+          <button
+            onClick={() => setShowCreditsModal(true)}
+            className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-2.5 py-2 text-[11px] text-slate-400 transition hover:border-slate-700 hover:text-white"
+            title="Các repo GitHub mã nguồn mở được tích hợp"
+          >
+            <GitBranch className="h-4 w-4 shrink-0 text-slate-300" />
+            <span className="hidden truncate lg:inline">GitHub Open-Source Stack</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content Area */}
+      <main className="relative flex-1 overflow-hidden">
+        {errorToast && (
+          <div className="absolute right-4 top-4 z-40 flex max-w-md items-center gap-3 rounded-xl border border-rose-500/40 bg-rose-950/95 px-4 py-3 text-xs text-rose-200 shadow-2xl backdrop-blur-md">
+            <span>{errorToast}</span>
+            <button
+              onClick={() => setErrorToast(null)}
+              className="text-rose-400 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        {activeTab === 'flipbook' && (
+          <FlipbookStudio
+            doc={doc}
+            settings={flipSettings}
+            onSettingsChange={setFlipSettings}
+            onUploadFiles={handleFilesUpload}
+            onLoadSample={handleLoadSample}
+            isLoading={Boolean(loadingState)}
+            jumpToPageRequest={jumpToPageRequest}
+            recentHistory={historyItems}
+            onQuickOpenHistory={handleOpenFromHistory}
+          />
+        )}
+
+        {activeTab === 'history' && (
+          <WorkHistory
+            items={historyItems}
+            activeDocId={doc?.id}
+            onOpenItem={handleOpenFromHistory}
+            onTogglePin={handleTogglePinHistory}
+            onRenameItem={handleRenameHistory}
+            onDeleteItem={handleDeleteHistory}
+            onClearAll={handleClearHistory}
+            onUploadClick={() => globalUploadRef.current?.click()}
+            onLoadSample={handleLoadSample}
+          />
+        )}
+
+        {activeTab === 'compressor' && (
+          <PdfCompressor
+            doc={doc}
+            onOpenCompressedInFlipbook={handleOpenCompressedInFlipbook}
+          />
+        )}
+
+        {activeTab === 'editor' && (
+          <PdfEditor doc={doc} onApplyEditedDoc={handleApplyEditedDoc} />
+        )}
+
+        {activeTab === 'translator' && (
+          <VisualTranslator
+            doc={doc}
+            onOpenTranslatedBook={(translatedDoc) => {
+              commitDocument(translatedDoc, true);
+            }}
+          />
+        )}
+
+        {activeTab === 'voice' && (
+          <VoiceStudio
+            doc={doc}
+            initialMode={voiceLaunch.mode}
+            initialSource={voiceLaunch.source}
+          />
+        )}
+
+        {activeTab === 'summarizer' && (
+          <ContentSummarizer
+            doc={doc}
+            onJumpToPage={(pageIdx) => {
+              setJumpToPageRequest({ index: pageIdx, nonce: Date.now() });
+              setActiveTab('flipbook');
+            }}
+            onOpenVoiceStudio={(mode) => {
+              setVoiceLaunch({ mode, source: 'summary' });
+              setActiveTab('voice');
+            }}
+          />
+        )}
+
+        {activeTab === 'converter' && (
+          <FormatConverter
+            doc={doc}
+            settings={flipSettings}
+            onLoadConvertedBook={(newDoc) => {
+              commitDocument(newDoc, true);
+            }}
+          />
+        )}
+      </main>
+
+      {/* Drag-and-drop full-screen overlay */}
+      {isDragging && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-sm">
+          <div className="rounded-3xl border-2 border-dashed border-amber-400 bg-slate-900/90 px-12 py-10 text-center shadow-2xl">
+            <Upload className="mx-auto h-12 w-12 animate-bounce text-amber-400" />
+            <p className="mt-3 text-lg font-bold text-white">
+              Thả tài liệu vào đây để tạo Sách Lật Trang!
+            </p>
+            <p className="mt-1 text-xs text-slate-400">
+              Hỗ trợ PDF, PowerPoint (.pptx), nhiều ảnh (JPG/PNG/WebP), Word (.docx),
+              Markdown (.md), TXT
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Global Loading Progress Overlay */}
+      {loadingState && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-2xl border border-slate-700 bg-slate-900 p-6 text-center shadow-2xl">
+            <div className="mx-auto mb-3 h-10 w-10 animate-spin rounded-full border-4 border-slate-700 border-t-amber-400" />
+            <p className="text-sm font-semibold text-white">{loadingState.label}</p>
+            <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-800">
+              <div
+                className="h-full bg-amber-400 transition-all duration-200"
+                style={{ width: `${loadingState.percent}%` }}
+              />
+            </div>
+            <p className="mt-1.5 text-xs text-slate-400">{loadingState.percent}%</p>
+          </div>
+        </div>
+      )}
+
+      {/* GitHub Open-Source Credits Modal */}
+      {showCreditsModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+            <div className="flex items-start justify-between">
+              <div className="flex items-center gap-2.5">
+                <GitBranch className="h-6 w-6 text-amber-400" />
+                <div>
+                  <h3 className="text-base font-bold text-white">
+                    Nền Tảng Mã Nguồn Mở GitHub Cao Cấp
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Xử lý 100% cục bộ trên trình duyệt — bảo mật, nhanh & không giới hạn
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setShowCreditsModal(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-2.5">
+              {GITHUB_REPOS.map((repo) => (
+                <a
+                  key={repo.name}
+                  href={repo.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="flex items-start justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/70 p-3 transition hover:border-amber-500/40"
+                >
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold text-amber-300">
+                        {repo.name}
+                      </span>
+                      <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-300">
+                        {repo.stars}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-slate-400">{repo.role}</p>
+                  </div>
+                  <ExternalLink className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" />
+                </a>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;
