@@ -191,14 +191,18 @@ const UNACCENTED_VI_COMMON = new Set([
 ]);
 
 function isLikelyEnglishToken(rawTok: string): boolean {
+  // Never classify any word containing Vietnamese diacritics / non-ASCII letters as English!
+  if (/[^\x00-\x7F]/.test(rawTok.replace(/[“”‘’«»–—…]/g, ''))) return false;
   const core = rawTok.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '');
   if (!core || core.length < 2) return false;
-  // Must be pure ASCII letters/digits/dots/hyphens (no Vietnamese diacritics)
+  // Must be pure ASCII letters/digits/dots/hyphens
   if (!/^[A-Za-z][A-Za-z0-9._-]*$/.test(core)) return false;
 
   const lower = core.toLowerCase();
   if (KNOWN_ENGLISH_WORDS.has(lower)) return true;
   if (UNACCENTED_VI_COMMON.has(lower)) return false;
+  // Exclude common 2-letter Vietnamese consonant pairs (ph, ch, th, nh, ng, tr, kh, gh, gi, qu)
+  if (core.length <= 2 && /^[a-z]+$/.test(core)) return false;
 
   // Contains CamelCase (e.g. StPageFlip, FlipBook, CoverFlow, WebView) or dot/hyphen tech name (pdf-lib, PDF.js)
   if (/[a-z][A-Z]/.test(core) || /[A-Za-z][.-][A-Za-z]/.test(core)) return true;
