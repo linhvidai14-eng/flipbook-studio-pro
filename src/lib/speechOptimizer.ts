@@ -87,6 +87,7 @@ function isValidViSyllable(raw: string): boolean {
       if (onset === 'c' && /^[ieêy]/.test(baseNuc)) continue;
       if (onset === 'k' && !/^[ieêy]/.test(baseNuc)) continue;
       if ((onset === 'gh' || onset === 'ngh') && !/^[ieê]/.test(baseNuc)) continue;
+      if (onset === 'gh' && baseNuc.startsWith('iêu')) continue;
       if (onset === 'g' && baseNuc.startsWith('uy')) continue;
       const tones = (
         nuc.normalize('NFD').match(/[\u0300\u0301\u0303\u0309\u0323]/g) || []
