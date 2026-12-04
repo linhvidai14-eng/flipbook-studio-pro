@@ -23,11 +23,13 @@ import type { BookDocument } from '../types';
 import { analyzeAndSummarize } from '../lib/summarizerEngine';
 import {
   EXPRESSION_PRESETS,
+  autoTagForeignPhrases,
   optimizeTextForExpressiveSpeech,
   parseExpressiveBeats,
   type ExpressionPreset,
 } from '../lib/speechOptimizer';
 import {
+  FPT_REGIONAL_VOICES,
   READING_STYLES,
   StaticHostTtsError,
   TTS_LANGUAGES,
@@ -45,6 +47,7 @@ import {
   type VoiceConfig,
   type VoiceGender,
 } from '../lib/ttsEngine';
+import type { QuotaFeatureKey } from '../lib/authStore';
 import {
   analyzePersonalVoiceAudio,
   deletePersonalVoice,
@@ -58,14 +61,17 @@ interface VoiceStudioProps {
   doc: BookDocument | null;
   initialMode?: 'reader' | 'podcast';
   initialSource?: 'doc' | 'summary' | 'custom';
+  onCheckQuota?: (feature: QuotaFeatureKey) => boolean;
 }
 
 export const VoiceStudio: React.FC<VoiceStudioProps> = ({
   doc,
   initialMode = 'reader',
   initialSource = 'doc',
+  onCheckQuota,
 }) => {
   const audioRef = useRef<HTMLAudioElement>(null);
+  const scriptTextareaRef = useRef<HTMLTextAreaElement>(null);
   const voiceUploadRef = useRef<HTMLInputElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordChunksRef = useRef<Blob[]>([]);
@@ -100,6 +106,7 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
     cloneBackend: 'acoustic-match',
     cloneServerUrl: 'http://127.0.0.1:7860/api/tts',
     elevenLabsApiKey: localStorage.getItem('fb_eleven_key') || '',
+    fptApiKey: localStorage.getItem('fb_fpt_key') || '',
   });
 
   // Personal Voice Cloning Profiles (IndexedDB)
@@ -210,11 +217,32 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
     }
   };
 
-  // Insert an expression cue tag into the text editor
+  // Insert an expression cue tag (or wrap highlighted English phrase in `[en: ...]`)
   const insertExpressionTag = (tag: string) => {
+    const ta = scriptTextareaRef.current;
+    if (tag === '[en: ...]' && ta) {
+      const start = ta.selectionStart ?? 0;
+      const end = ta.selectionEnd ?? 0;
+      const selected = activeText.slice(start, end).trim();
+      const replacement = selected ? `[en: ${selected}]` : '[en: FlipBook Studio]';
+      const next =
+        activeText.slice(0, start) + replacement + activeText.slice(end);
+      setTextSource('custom');
+      setCustomText(next);
+      return;
+    }
     const next = `${activeText.trim()} ${tag} `;
     setTextSource('custom');
     setCustomText(next);
+  };
+
+  const handleAutoTagEnglish = () => {
+    const tagged = autoTagForeignPhrases(activeText);
+    setTextSource('custom');
+    setCustomText(tagged);
+    setOptimizeNote(
+      'Đã tự động gắn thẻ [en: ...] cho các từ/cụm từ tiếng Anh — máy sẽ chuyển sang giọng Anh bản xứ khi đọc các cụm này!'
+    );
   };
 
   // Save uploaded or recorded personal voice clip into IndexedDB with F0 acoustic analysis
@@ -310,6 +338,7 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
   };
 
   const handleGenerateSpeech = async () => {
+    if (onCheckQuota && !onCheckQuota('voice')) return;
     const textToRead = activeText.trim();
     if (!textToRead) {
       setError('Không có nội dung văn bản để đọc.');
@@ -317,6 +346,9 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
     }
     if (voiceConfig.elevenLabsApiKey?.trim()) {
       localStorage.setItem('fb_eleven_key', voiceConfig.elevenLabsApiKey.trim());
+    }
+    if (voiceConfig.fptApiKey?.trim()) {
+      localStorage.setItem('fb_fpt_key', voiceConfig.fptApiKey.trim());
     }
     stopOnlineLivePlayer();
     setError(null);
@@ -424,6 +456,7 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
   };
 
   const handleRenderPodcastAudio = async () => {
+    if (onCheckQuota && !onCheckQuota('voice')) return;
     let turnsToUse = podcastTurns;
     if (turnsToUse.length === 0) {
       const srcText = activeText.trim();
@@ -493,32 +526,39 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
   };
 
   const handleBrowserQuickSpeak = () => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      setError('Trình duyệt hiện tại không hỗ trợ Web Speech API.');
-      return;
-    }
-    if (browserSpeaking) {
-      window.speechSynthesis.cancel();
+    if (browserSpeaking || livePlayState) {
+      stopOnlineLivePlayer();
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
       setBrowserSpeaking(false);
       return;
     }
-    const clean = activeText
-      .replace(/\[(hào hứng|nhấn mạnh|trầm lắng|cười nhẹ|nghỉ)\]/gi, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (!clean) {
+    const raw = activeText.trim();
+    if (!raw) {
       setError('Không có văn bản để đọc.');
       return;
     }
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(clean.slice(0, 4500));
-    utter.lang = voiceConfig.langCode === 'vi' ? 'vi-VN' : voiceConfig.langCode;
-    utter.rate = Math.max(0.75, Math.min(1.5, voiceConfig.speed));
-    utter.pitch = Math.max(0.6, Math.min(1.5, 1 + voiceConfig.pitchShift * 0.08));
-    utter.onend = () => setBrowserSpeaking(false);
-    utter.onerror = () => setBrowserSpeaking(false);
+    const beats = parseExpressiveBeats(raw.slice(0, 4500)).map((b) => ({
+      text: b.text,
+      gender: voiceConfig.personalVoice
+        ? voiceConfig.personalVoice.detectedGender
+        : voiceConfig.gender,
+      rateMultiplier: b.rateMultiplier,
+      pitchDeltaHz: b.pitchDeltaHz,
+      pauseAfterMs: b.pauseAfterMs,
+    }));
     setBrowserSpeaking(true);
-    window.speechSynthesis.speak(utter);
+    onlineControllerRef.current = playExpressiveOnlineBeats({
+      beats,
+      config: voiceConfig,
+      onBeatChange: (index, total, label) =>
+        setLivePlayState({ index, total, label }),
+      onDone: () => {
+        setLivePlayState(null);
+        setBrowserSpeaking(false);
+      },
+    });
   };
 
   const handleDownloadAudio = () => {
@@ -535,6 +575,9 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
   };
 
   const engineLabel = (eng: string) => {
+    if (eng.startsWith('fpt-ai-'))
+      return `FPT.AI 3 Miền Chính Gốc (${eng.replace('fpt-ai-', '')})`;
+    if (eng.includes('gemini-native-tts')) return 'Gemini 2.5 Native Expressive TTS';
     if (eng.includes('elevenlabs')) return 'ElevenLabs Instant Voice Clone';
     if (eng.includes('local-voice-clone'))
       return 'Local Open-Source Voice Clone (VieNeu-TTS / F5-TTS / Fish-Speech)';
@@ -954,29 +997,47 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
                 </div>
               )}
 
-              {/* Quick Expression Cue Tag Pills */}
+              {/* Quick Expression & English Code-Switching Tag Pills */}
               <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-slate-500">Chèn thẻ cảm xúc:</span>
+                <span className="text-[11px] text-slate-500">Chèn thẻ cảm xúc / ngoại ngữ:</span>
                 {[
                   { tag: '[hào hứng]', label: '✨ Hào hứng' },
                   { tag: '[nhấn mạnh]', label: '🎯 Nhấn mạnh' },
                   { tag: '[cười nhẹ]', label: '😊 Cười nhẹ' },
                   { tag: '[trầm lắng]', label: '🌙 Trầm lắng' },
                   { tag: '[nghỉ]', label: '⏸ Ngắt nghỉ' },
+                  { tag: '[en: ...]', label: '🇬🇧 Bọc tiếng Anh [en:]' },
                 ].map((item) => (
                   <button
                     key={item.tag}
                     onClick={() => insertExpressionTag(item.tag)}
-                    className="rounded-full border border-slate-700 bg-slate-800/80 px-2.5 py-0.5 text-[11px] text-slate-300 transition hover:border-amber-400 hover:text-amber-300"
+                    className={`rounded-full border px-2.5 py-0.5 text-[11px] transition ${
+                      item.tag === '[en: ...]'
+                        ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200 hover:border-cyan-300'
+                        : 'border-slate-700 bg-slate-800/80 text-slate-300 hover:border-amber-400 hover:text-amber-300'
+                    }`}
+                    title={
+                      item.tag === '[en: ...]'
+                        ? 'Bôi đen từ tiếng Anh trong ô rồi bấm để đọc chuẩn phát âm tiếng Anh bản xứ'
+                        : undefined
+                    }
                   >
                     {item.label}
                   </button>
                 ))}
+                <button
+                  onClick={handleAutoTagEnglish}
+                  className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25"
+                  title="Tự động nhận diện các từ tiếng Anh (StPageFlip, pdf-lib, FlipBook Studio Pro...) và gắn thẻ [en: ...]"
+                >
+                  ⚡ Tự gắn [en:] từ Tiếng Anh
+                </button>
               </div>
 
               {/* Main Editable Script Box */}
               <div className="mt-2.5">
                 <textarea
+                  ref={scriptTextareaRef}
                   rows={studioMode === 'podcast' ? 5 : 8}
                   value={activeText}
                   onChange={(e) => {
@@ -1290,32 +1351,92 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
               </div>
             </div>
 
-            {/* Vietnamese Regional Tone */}
+            {/* Vietnamese Regional Tone + Genuine 3-Region FPT.AI / VieNeu-TTS */}
             {voiceConfig.langCode === 'vi' && (
-              <div>
-                <label className="mb-1.5 block font-semibold text-slate-300">
-                  Âm sắc vùng miền (Bắc • Trung • Nam)
-                </label>
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="font-semibold text-slate-300">
+                    Giọng vùng miền (Bắc • Trung • Nam)
+                  </label>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[9px] font-bold ${
+                      voiceConfig.fptApiKey?.trim()
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-slate-800 text-slate-400'
+                    }`}
+                  >
+                    {voiceConfig.fptApiKey?.trim()
+                      ? 'FPT.AI 3 Miền Thật'
+                      : 'EQ Chuẩn (Nhập key để mở 3 miền thật)'}
+                  </span>
+                </div>
                 <div className="space-y-1.5">
-                  {VIETNAM_REGIONS.map((reg) => (
-                    <button
-                      key={reg.id}
-                      onClick={() =>
-                        setVoiceConfig({
-                          ...voiceConfig,
-                          region: reg.id as VietnamRegion,
-                        })
-                      }
-                      className={`w-full rounded-xl border p-2 text-left transition ${
-                        voiceConfig.region === reg.id
-                          ? 'border-amber-400 bg-amber-500/15 text-white'
-                          : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'
-                      }`}
+                  {VIETNAM_REGIONS.map((reg) => {
+                    const fptVoice =
+                      FPT_REGIONAL_VOICES[reg.id as VietnamRegion][voiceConfig.gender];
+                    return (
+                      <button
+                        key={reg.id}
+                        onClick={() =>
+                          setVoiceConfig({
+                            ...voiceConfig,
+                            region: reg.id as VietnamRegion,
+                          })
+                        }
+                        className={`w-full rounded-xl border p-2 text-left transition ${
+                          voiceConfig.region === reg.id
+                            ? 'border-amber-400 bg-amber-500/15 text-white'
+                            : 'border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="font-semibold text-amber-300">{reg.label}</p>
+                          <span className="text-[9px] text-cyan-300">
+                            {fptVoice.label.split(' (')[0]}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-slate-400">{reg.desc}</p>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Optional Free FPT.AI API Key for 100% Native 3-Region Accents */}
+                <div className="rounded-xl border border-cyan-500/25 bg-cyan-950/20 p-2.5">
+                  <label className="mb-1 flex items-center justify-between text-[10px] font-semibold text-cyan-300">
+                    <span>FPT.AI API Key (Free 100k ký tự/tháng — Giọng 3 miền thật)</span>
+                    <a
+                      href="https://console.fpt.ai/"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="underline hover:text-white"
                     >
-                      <p className="font-semibold text-amber-300">{reg.label}</p>
-                      <p className="text-[10px] text-slate-400">{reg.desc}</p>
-                    </button>
-                  ))}
+                      Lấy key free ↗
+                    </a>
+                  </label>
+                  <input
+                    type="password"
+                    value={voiceConfig.fptApiKey || ''}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setVoiceConfig({ ...voiceConfig, fptApiKey: val });
+                      localStorage.setItem('fb_fpt_key', val.trim());
+                    }}
+                    placeholder="Dán FPT.AI Key để mở giọng Ban Mai / Mỹ An / Lan Nhi thật..."
+                    className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-[11px] text-slate-100 outline-none focus:border-cyan-400"
+                  />
+                  <p className="mt-1 text-[9.5px] leading-snug text-slate-400">
+                    Gợi ý GitHub mã nguồn mở 3 miền chạy offline:{' '}
+                    <a
+                      href="https://github.com/pnnbao97/VieNeu-TTS"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="font-semibold text-fuchsia-300 underline"
+                    >
+                      pnnbao97/VieNeu-TTS
+                    </a>{' '}
+                    (kết nối trong tab Giọng Cá Nhân).
+                  </p>
                 </div>
               </div>
             )}

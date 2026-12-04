@@ -326,6 +326,77 @@ function flipbookTtsPlugin(): Plugin {
           )
         }
       })
+
+      // FPT.AI Genuine 3-Region Vietnamese TTS proxy (Bắc: banmai/leminh, Trung: myan/giahuy, Nam: lannhi/minhquang)
+      server.middlewares.use('/api/fpt-tts', async (req, res, next) => {
+        if (req.method !== 'POST') return next()
+        try {
+          const chunks: Buffer[] = []
+          for await (const c of req) {
+            chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c))
+          }
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            apiKey?: string
+            voice?: string
+            speed?: number
+            text?: string
+          }
+          if (!body.apiKey?.trim()) {
+            res.statusCode = 400
+            res.end(JSON.stringify({ error: 'Thiếu FPT.AI API Key' }))
+            return
+          }
+          const text = (body.text || '').trim().slice(0, 4800)
+          const fptSpeed = Math.max(-3, Math.min(3, Math.round(((body.speed ?? 1.05) - 1) * 5)))
+          const initRes = await fetch('https://api.fpt.ai/hmi/tts/v5', {
+            method: 'POST',
+            headers: {
+              'api-key': body.apiKey.trim(),
+              voice: body.voice || 'banmai',
+              speed: String(fptSpeed),
+              'Content-Type': 'text/plain; charset=utf-8',
+            },
+            body: text,
+          })
+          const initJson = (await initRes.json()) as {
+            error?: number
+            async?: string
+            message?: string
+          }
+          if (!initRes.ok || initJson.error !== 0 || !initJson.async) {
+            throw new Error(initJson.message || `FPT.AI TTS lỗi (${initRes.status})`)
+          }
+
+          // Poll async audio URL cleanly until FPT finishes rendering MP3 (typically 1-3s)
+          let audioBuf: Buffer | null = null
+          for (let tries = 0; tries < 14; tries++) {
+            await new Promise((r) => setTimeout(r, tries === 0 ? 700 : 850))
+            const poll = await fetch(initJson.async)
+            if (poll.ok) {
+              const arr = await poll.arrayBuffer()
+              if (arr.byteLength > 512) {
+                audioBuf = Buffer.from(arr)
+                break
+              }
+            }
+          }
+          if (!audioBuf) {
+            throw new Error('FPT.AI đang xử lý quá lâu, vui lòng thử lại.')
+          }
+          res.statusCode = 200
+          res.setHeader('Content-Type', 'audio/mpeg')
+          res.setHeader('X-TTS-Engine', `fpt-ai-${body.voice || 'banmai'}`)
+          res.end(audioBuf)
+        } catch (err) {
+          res.statusCode = 500
+          res.setHeader('Content-Type', 'application/json')
+          res.end(
+            JSON.stringify({
+              error: err instanceof Error ? err.message : 'Lỗi kết nối FPT.AI TTS',
+            })
+          )
+        }
+      })
     },
   }
 }

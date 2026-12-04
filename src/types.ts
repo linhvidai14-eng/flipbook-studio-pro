@@ -6,7 +6,8 @@ export type ActiveTab =
   | 'translator'
   | 'voice'
   | 'summarizer'
-  | 'converter';
+  | 'converter'
+  | 'admin';
 
 export type DeskTheme = 'dark' | 'warm' | 'light' | 'emerald';
 

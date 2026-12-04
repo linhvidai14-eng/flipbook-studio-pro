@@ -147,9 +147,205 @@ export function fixSpacedAndMergedVietnamese(raw: string): string {
   );
 }
 
+export interface LanguageChunk {
+  text: string;
+  lang: string; // e.g., 'vi', 'en-US', 'ja', 'zh-CN', 'ko', 'fr'
+}
+
+const KNOWN_ENGLISH_WORDS = new Set([
+  'pdf', 'pdf.js', 'pdf-lib', 'stpageflip', 'flipbook', 'studio', 'pro',
+  'html', 'html5', 'css', 'js', 'ts', 'javascript', 'typescript', 'react', 'vite',
+  'pptx', 'docx', 'xlsx', 'ppt', 'doc', 'word', 'excel', 'powerpoint', 'markdown',
+  'github', 'google', 'gemini', 'chatgpt', 'openai', 'elevenlabs', 'fpt', 'fpt.ai',
+  'vieneu-tts', 'fish-speech', 'f5-tts', 'edge', 'chrome', 'safari', 'iphone', 'ipad', 'ios', 'android', 'windows', 'macos',
+  'podcast', 'audio', 'video', 'voice', 'clone', 'neural', 'tts', 'ocr', 'ai', 'api', 'ui', 'ux', 'cpu', 'gpu', 'url', 'qr', 'rgb', 'cmyk', 'hex',
+  'canvas', 'coverflow', 'cover', 'flow', 'webview', 'offline', 'online', 'cloud', 'server', 'local', 'desktop', 'mobile',
+  'watermark', 'mosaic', 'minimap', 'zoom', 'fit', 'pan', 'drag', 'drop', 'export', 'import', 'backup', 'download', 'upload',
+  'brand', 'branding', 'guideline', 'guidelines', 'identity', 'logo', 'icon', 'icons', 'font', 'fonts', 'typography', 'layout', 'design', 'slide', 'slides', 'template', 'templates',
+  'marketing', 'digital', 'social', 'media', 'content', 'review', 'feedback', 'dashboard', 'workflow', 'checklist', 'key', 'vip', 'admin', 'test', 'demo', 'sample', 'free', 'premium', 'pro',
+  'png', 'jpg', 'jpeg', 'webp', 'svg', 'wav', 'mp3', 'zip', 'json', 'txt', 'md', 'tesseract', 'tesseract.js', 'mammoth', 'jszip', 'indexeddb',
+  'smart', 'auto', 'live', 'real-time', 'realtime', 'speaker', 'host', 'script', 'prompt', 'style', 'preset', 'mode', 'panel', 'toolbar', 'sidebar', 'scroll', 'click', 'swipe', 'touch',
+]);
+
+// Common short unaccented Vietnamese words that must NEVER be misclassified as English
+const UNACCENTED_VI_COMMON = new Set([
+  'a', 'ai', 'an', 'anh', 'ao', 'ba', 'ban', 'bao', 'bay', 'be', 'ben', 'bi', 'bia', 'bien', 'binh', 'bo', 'bon', 'bong', 'buoc',
+  'ca', 'cac', 'cach', 'cai', 'cam', 'can', 'cao', 'cap', 'cat', 'cau', 'cay', 'cha', 'chan', 'chao', 'chat', 'chau', 'che', 'chen', 'chi', 'chia', 'chieu', 'chim', 'chin', 'cho', 'chon', 'chong', 'chu', 'chua', 'chuan', 'chung', 'chuyen', 'co', 'coi', 'con', 'cong', 'cu', 'cua', 'cuc', 'cung', 'cuoc', 'cuoi', 'cuon',
+  'da', 'dai', 'dan', 'dang', 'danh', 'dao', 'dat', 'dau', 'day', 'de', 'dem', 'den', 'dep', 'di', 'dia', 'dich', 'diem', 'dien', 'dieu', 'dinh', 'do', 'doc', 'doi', 'don', 'dong', 'du', 'dua', 'duc', 'dung', 'duoc', 'duoi', 'duong',
+  'em', 'ga', 'gan', 'gang', 'gao', 'gap', 'gat', 'gay', 'ghe', 'ghep', 'ghi', 'gia', 'giai', 'giam', 'gian', 'giao', 'giay', 'gio', 'gioi', 'giu', 'giua', 'giup', 'go', 'goc', 'goi', 'gom', 'gon', 'guong',
+  'ha', 'hai', 'ham', 'han', 'hang', 'hanh', 'hao', 'hat', 'hay', 'he', 'hen', 'het', 'hien', 'hieu', 'hinh', 'ho', 'hoa', 'hoac', 'hoan', 'hoang', 'hoc', 'hoi', 'hom', 'hon', 'hop', 'huong', 'huy',
+  'in', 'it', 'ke', 'kem', 'kenh', 'keo', 'ket', 'kha', 'khac', 'khach', 'kham', 'khan', 'khao', 'kheo', 'khi', 'khien', 'kho', 'khoa', 'khoang', 'khoi', 'khong', 'khu', 'khung', 'kia', 'kiem', 'kien', 'kieu', 'kim', 'kinh', 'ky',
+  'la', 'lai', 'lam', 'lan', 'lang', 'lanh', 'lap', 'lat', 'lau', 'lay', 'le', 'len', 'lien', 'linh', 'lo', 'loai', 'loc', 'loi', 'lon', 'long', 'lop', 'lu', 'lua', 'luat', 'luc', 'luon', 'luong', 'luot', 'luu', 'ly',
+  'ma', 'mai', 'man', 'mang', 'manh', 'mat', 'mau', 'may', 'me', 'mem', 'men', 'met', 'mi', 'mien', 'minh', 'mo', 'moc', 'moi', 'mon', 'mong', 'mot', 'mua', 'muc', 'mui', 'muon', 'muot', 'my',
+  'na', 'nam', 'nan', 'nang', 'nao', 'nap', 'nay', 'ne', 'nem', 'nen', 'neo', 'nep', 'net', 'neu', 'nga', 'ngai', 'ngan', 'ngang', 'ngay', 'nghe', 'nghi', 'nghia', 'ngo', 'ngoai', 'ngon', 'ngu', 'ngung', 'nguoi', 'nguon', 'nguyen', 'nha', 'nhac', 'nham', 'nhan', 'nhanh', 'nhap', 'nhat', 'nhau', 'nhe', 'nhieu', 'nhin', 'nho', 'nhom', 'nhu', 'nhung', 'niem', 'ninh', 'no', 'noi', 'non', 'nong', 'not', 'nu', 'nua', 'nui', 'nuoc', 'nuoi', 'nut',
+  'o', 'oc', 'oi', 'om', 'on', 'ong', 'op', 'ot',
+  'pha', 'phai', 'pham', 'phan', 'phap', 'phat', 'phep', 'phi', 'phia', 'phien', 'phim', 'pho', 'phong', 'phu', 'phuc', 'phung', 'phuong', 'phut', 'pin',
+  'qua', 'quan', 'quang', 'quanh', 'quay', 'que', 'quen', 'quet', 'quy', 'quyen', 'quyet',
+  'ra', 'rac', 'rai', 'ran', 'rang', 'ranh', 'rap', 'rat', 'rau', 're', 'ren', 'rieng', 'ro', 'roi', 'rong', 'rot', 'ru', 'rua', 'rung', 'ruot', 'rut',
+  'sa', 'sach', 'sai', 'sam', 'san', 'sang', 'sanh', 'sao', 'sap', 'sat', 'sau', 'say', 'se', 'sen', 'set', 'si', 'sieu', 'sinh', 'so', 'soi', 'son', 'song', 'sot', 'su', 'sua', 'suc', 'suong', 'suot', 'suy',
+  'ta', 'tac', 'tach', 'tai', 'tam', 'tan', 'tang', 'tanh', 'tao', 'tap', 'tat', 'tau', 'tay', 'te', 'tem', 'ten', 'tep', 'tet', 'tha', 'thac', 'thai', 'tham', 'than', 'thang', 'thanh', 'thao', 'thap', 'that', 'thau', 'thay', 'the', 'them', 'theo', 'thep', 'thi', 'thich', 'thien', 'thiet', 'thieu', 'thinh', 'thit', 'tho', 'thoa', 'thoai', 'thoat', 'thoi', 'thong', 'thu', 'thua', 'thuan', 'thuat', 'thuc', 'thue', 'thung', 'thuoc', 'thuong', 'thuy', 'thuyen', 'ti', 'tia', 'tich', 'tien', 'tieng', 'tiep', 'tiet', 'tieu', 'tim', 'tin', 'tinh', 'to', 'toa', 'toan', 'toc', 'toi', 'tom', 'ton', 'tong', 'tot', 'tra', 'trach', 'trai', 'tram', 'tran', 'trang', 'tranh', 'trao', 'trau', 'tre', 'tren', 'treo', 'tri', 'trich', 'trien', 'trieu', 'trinh', 'tro', 'troi', 'tron', 'trong', 'tru', 'trua', 'truc', 'trung', 'truoc', 'truong', 'truyen', 'tu', 'tua', 'tuan', 'tuc', 'tui', 'tung', 'tuoi', 'tuong', 'tuy', 'tuyen', 'tuyet', 'ty',
+  'u', 'ua', 'uc', 'ui', 'um', 'un', 'ung', 'uoc', 'uon', 'uong', 'up', 'ut', 'uu', 'uy',
+  'va', 'vac', 'vai', 'van', 'vang', 'vanh', 'vao', 'vat', 'vay', 've', 'ven', 'vet', 'vi', 'via', 'viec', 'vien', 'viet', 'vinh', 'vit', 'vo', 'voc', 'voi', 'von', 'vong', 'vu', 'vua', 'vui', 'vung', 'vuon', 'vuot', 'vut',
+  'xa', 'xac', 'xach', 'xai', 'xam', 'xan', 'xang', 'xanh', 'xao', 'xap', 'xat', 'xau', 'xay', 'xe', 'xem', 'xen', 'xep', 'xet', 'xi', 'xin', 'xinh', 'xo', 'xoa', 'xoay', 'xoi', 'xom', 'xong', 'xu', 'xua', 'xuan', 'xuat', 'xuc', 'xung', 'xuong', 'xuoi', 'xuyen',
+  'y', 'yeu', 'yen', 'zalo',
+]);
+
+function isLikelyEnglishToken(rawTok: string): boolean {
+  const core = rawTok.replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '');
+  if (!core || core.length < 2) return false;
+  // Must be pure ASCII letters/digits/dots/hyphens (no Vietnamese diacritics)
+  if (!/^[A-Za-z][A-Za-z0-9._-]*$/.test(core)) return false;
+
+  const lower = core.toLowerCase();
+  if (KNOWN_ENGLISH_WORDS.has(lower)) return true;
+  if (UNACCENTED_VI_COMMON.has(lower)) return false;
+
+  // Contains CamelCase (e.g. StPageFlip, FlipBook, CoverFlow, WebView) or dot/hyphen tech name (pdf-lib, PDF.js)
+  if (/[a-z][A-Z]/.test(core) || /[A-Za-z][.-][A-Za-z]/.test(core)) return true;
+
+  // Letters that don't exist in Vietnamese alphabet: f, j, w, z (except zalo)
+  if (/[fjwz]/i.test(core)) return true;
+
+  // Non-Vietnamese English consonant clusters or endings
+  if (
+    /^(bl|br|cl|cr|dr|fl|fr|gl|gr|pl|pr|sc|sh|sk|sl|sm|sn|sp|st|str|sw|tw|wh|wr)/i.test(
+      lower
+    ) ||
+    /(tion|sion|ment|ness|able|ible|ship|hood|ward|less|ful|ous|ive|ize|ify|ing|ed|er|ly|ck|sh|th|gh|ph|xt|pt|ct|lt|nt|rt|st|sk|sp|nd|rd|ld|rk|lk|nk|mp|mb|ft|lf|rf|lm|rm|sm|book|flow|view|page|lib|app|hub|kit|map|box|doc|web|net)$/i.test(
+      lower
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+// Automatically wrap English / foreign tech & brand phrases inside Vietnamese text as `[en: ...]`
+// so the TTS engine switches seamlessly to native English pronunciation!
+export function autoTagForeignPhrases(text: string): string {
+  // Preserve already-tagged segments `[en: ...]`, `[hào hứng]`, etc.
+  const segments = text.split(/(\[(?:en|ja|zh|ko|fr|de|es|hào hứng|nhấn mạnh|trầm lắng|cười nhẹ|nghỉ)(?::[^\]]+)?\])/gi);
+
+  return segments
+    .map((seg) => {
+      if (/^\[/.test(seg)) return seg;
+
+      // Tokenize by whitespace while keeping punctuation intact
+      const tokens = seg.split(/(\s+)/);
+      const out: string[] = [];
+      let enRun: string[] = [];
+      let pendingSpace = '';
+
+      const flushEnRun = () => {
+        if (enRun.length === 0) return;
+        // Pull trailing punctuation outside the `[en: ...]` tag so sentence splitting still works cleanly
+        const last = enRun[enRun.length - 1];
+        const trailMatch = last.match(/([.,!?;:…)]+)$/);
+        let trailPunct = '';
+        if (trailMatch && !/\.js$/i.test(last)) {
+          trailPunct = trailMatch[1];
+          enRun[enRun.length - 1] = last.slice(0, -trailPunct.length);
+        }
+        const first = enRun[0];
+        const leadMatch = first.match(/^([(«"']+)/);
+        let leadPunct = '';
+        if (leadMatch) {
+          leadPunct = leadMatch[1];
+          enRun[0] = first.slice(leadPunct.length);
+        }
+        const phrase = enRun.join(' ').trim();
+        if (phrase) {
+          out.push(`${leadPunct}[en: ${phrase}]${trailPunct}`);
+        }
+        enRun = [];
+      };
+
+      for (const tok of tokens) {
+        if (/^\s+$/.test(tok)) {
+          if (enRun.length > 0) {
+            pendingSpace = tok;
+          } else {
+            out.push(tok);
+          }
+          continue;
+        }
+        if (!tok) continue;
+
+        if (isLikelyEnglishToken(tok)) {
+          enRun.push(tok);
+          pendingSpace = '';
+          // If this English token ends with sentence-closing punctuation (like `StPageFlip,`), flush after it
+          if (/[.,!?;:…)]$/.test(tok) && !/\.js$/i.test(tok)) {
+            flushEnRun();
+          }
+        } else {
+          if (enRun.length > 0) {
+            flushEnRun();
+            if (pendingSpace) {
+              out.push(pendingSpace);
+              pendingSpace = '';
+            }
+          }
+          out.push(tok);
+        }
+      }
+
+      if (enRun.length > 0) {
+        flushEnRun();
+      }
+      if (pendingSpace) {
+        out.push(pendingSpace);
+      }
+
+      return out.join('');
+    })
+    .join('');
+}
+
+// Split a beat containing inline foreign annotations `[en: StPageFlip]`, `[ja: ...]`, etc.
+// into ordered language-tagged sub-chunks so TTS speaks each language with its native voice!
+export function splitLanguageChunks(
+  text: string,
+  defaultLang = 'vi'
+): LanguageChunk[] {
+  const chunks: LanguageChunk[] = [];
+  const regex = /\[(en|en-US|en-GB|ja|zh|zh-CN|ko|fr|de|es)\s*:\s*([^\]]+)\]/gi;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+
+  const mapLangCode = (raw: string): string => {
+    const low = raw.toLowerCase();
+    if (low === 'en' || low === 'en-us') return 'en-US';
+    if (low === 'en-gb') return 'en-GB';
+    if (low === 'zh' || low === 'zh-cn') return 'zh-CN';
+    return low;
+  };
+
+  while ((match = regex.exec(text)) !== null) {
+    const before = text.slice(lastIdx, match.index).replace(/\s+/g, ' ').trim();
+    if (before && /[\p{L}\p{N}]/u.test(before)) {
+      chunks.push({ text: before, lang: defaultLang });
+    }
+    const foreignText = match[2].replace(/\s+/g, ' ').trim();
+    if (foreignText && /[\p{L}\p{N}]/u.test(foreignText)) {
+      chunks.push({ text: foreignText, lang: mapLangCode(match[1]) });
+    }
+    lastIdx = match.index + match[0].length;
+  }
+
+  const tail = text.slice(lastIdx).replace(/\s+/g, ' ').trim();
+  if (tail && /[\p{L}\p{N}]/u.test(tail)) {
+    chunks.push({ text: tail, lang: defaultLang });
+  }
+
+  return chunks;
+}
+
 // Normalize dry PDF symbols/abbreviations into natural spoken Vietnamese
+// AND auto-annotate English/tech words with `[en: ...]` so they are spoken in real English!
 function normalizeSpokenVietnamese(raw: string): string {
-  return fixSpacedAndMergedVietnamese(raw)
+  const cleaned = fixSpacedAndMergedVietnamese(raw)
     .replace(/\r\n/g, '\n')
     .replace(/[•▪●■◆►]/g, '')
     .replace(/^\s*[-*]\s+/gm, '')
@@ -159,17 +355,12 @@ function normalizeSpokenVietnamese(raw: string): string {
     .replace(/\bTP\.?\s*HCM\b/gi, 'Thành phố Hồ Chí Minh')
     .replace(/\bVD\s*:/gi, 'Ví dụ như, ')
     .replace(/\bHSNL\b/g, 'Hồ sơ năng lực')
-    .replace(/\bAI\b/g, 'Ây Ai')
-    .replace(/\bPDF\b/g, 'Pê Đê Ép')
-    .replace(/\bHTML\b/g, 'Hát Tê Mờ Lờ')
-    .replace(/\bPPTX\b/g, 'Pao ơ Poi')
-    .replace(/\bDOCX\b/g, 'Quất')
-    .replace(/\bCPU\b/g, 'Xê Pê U')
-    .replace(/\bGPU\b/g, 'Gờ Pê U')
     .replace(/\s*\/\s*/g, ' hoặc ')
     .replace(/\(([^)]{2,60})\)/g, ', tức là $1,')
     .replace(/\s+/g, ' ')
     .trim();
+
+  return autoTagForeignPhrases(cleaned);
 }
 
 // Break overly long sentences cleanly so the neural voice breathes like a human speaker
@@ -293,7 +484,8 @@ Quy tắc bắt buộc:
    - [trầm lắng] cho câu lắng đọng, suy tư
    - [cười nhẹ] cho câu vui vẻ, thân thiện, dí dỏm
    - [nghỉ] ở cuối câu cần khoảng lặng hít thở
-3. KHÔNG dùng dấu markdown (*, #, **), KHÔNG giải thích thêm — chỉ trả về trực tiếp kịch bản đọc đã tối ưu.
+3. QUAN TRỌNG: Bọc các từ/cụm từ tiếng Anh hoặc tên công nghệ (ví dụ PDF.js, FlipBook Studio Pro, StPageFlip, PowerPoint, Marketing...) trong cặp thẻ [en: ...] để hệ thống chuyển sang giọng tiếng Anh bản xứ phát âm chuẩn (ví dụ: "Sử dụng [en: FlipBook Studio Pro] rất tiện lợi").
+4. KHÔNG dùng dấu markdown (*, #, **), KHÔNG giải thích thêm — chỉ trả về trực tiếp kịch bản đọc đã tối ưu.
 
 Văn bản gốc:
 ${clean.slice(0, 6000)}`;

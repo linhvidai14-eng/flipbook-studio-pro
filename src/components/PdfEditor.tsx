@@ -8,6 +8,7 @@ import {
   BookOpen,
   CheckCircle2,
   Copy,
+  Crosshair,
   Download,
   Eraser,
   FilePlus2,
@@ -19,7 +20,12 @@ import {
   ImagePlus,
   Italic,
   Layers,
+  Map as MapIcon,
   MousePointer2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   PenTool,
   Plus,
   RotateCw,
@@ -58,10 +64,12 @@ import {
   sampleBoxColors,
 } from '../lib/canvasEffects';
 import { detectTextBlocksWithOcr } from '../lib/translatorEngine';
+import type { QuotaFeatureKey } from '../lib/authStore';
 
 interface PdfEditorProps {
   doc: BookDocument | null;
   onApplyEditedDoc: (updatedPages: BookPage[], pdfBytes: Uint8Array) => void;
+  onCheckQuota?: (feature: QuotaFeatureKey) => boolean;
 }
 
 function parsePageRange(input: string, maxPages: number): number[] {
@@ -85,7 +93,11 @@ function parsePageRange(input: string, maxPages: number): number[] {
   return Array.from(result).sort((a, b) => a - b);
 }
 
-export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) => {
+export const PdfEditor: React.FC<PdfEditorProps> = ({
+  doc,
+  onApplyEditedDoc,
+  onCheckQuota,
+}) => {
   const mergeInputRef = useRef<HTMLInputElement>(null);
   const insertTargetIndexRef = useRef<number | null>(null);
   const viewportScrollRef = useRef<HTMLDivElement>(null);
@@ -104,20 +116,32 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
   const [pages, setPages] = useState<BookPage[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
 
+  // Collapsible side panels + Minimap visibility
+  const [showLeftRail, setShowLeftRail] = useState(true);
+  const [showRightPanel, setShowRightPanel] = useState(true);
+  const [showMinimap, setShowMinimap] = useState(true);
+
   // Drag-and-drop page reordering + multi-select batch delete
   const [draggedPageIdx, setDraggedPageIdx] = useState<number | null>(null);
   const [dragOverPageIdx, setDragOverPageIdx] = useState<number | null>(null);
   const [checkedPageIds, setCheckedPageIds] = useState<Set<string>>(new Set());
 
-  // Zoom & Pan state for inspecting / editing zoomed PDF pages
+  // Infinite Free-Pan Canvas & Zoom state
   const [editorZoom, setEditorZoom] = useState(1);
+  const [panOffset, setPanOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isPanDragging, setIsPanDragging] = useState(false);
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({
+    w: 760,
+    h: 580,
+  });
   const [spacePanning, setSpacePanning] = useState(false);
   const panDragRef = useRef<{
     startX: number;
     startY: number;
-    origScrollLeft: number;
-    origScrollTop: number;
+    origPanX: number;
+    origPanY: number;
   } | null>(null);
+  const minimapDraggingRef = useRef(false);
 
   // Annotation state per page ID
   const [annotationsByPage, setAnnotationsByPage] = useState<
@@ -370,7 +394,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
     };
   }, [currentPage?.id]);
 
-  // Spacebar temporary Hand-Pan shortcut
+  // Spacebar temporary Hand-Pan shortcut + Viewport ResizeObserver for dynamic Fit
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
@@ -392,6 +416,21 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
       window.removeEventListener('keyup', onKeyUp);
     };
   }, []);
+
+  useEffect(() => {
+    const el = viewportScrollRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 40 && rect.height > 40) {
+        setViewportSize({ w: Math.round(rect.width), h: Math.round(rect.height) });
+      }
+    };
+    syncSize();
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [subTab, showLeftRail, showRightPanel, doc?.id]);
 
   if (!doc || !currentPage) {
     return (
@@ -670,6 +709,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
   };
 
   const handleSplitExport = async () => {
+    if (onCheckQuota && !onCheckQuota('pdf_edit')) return;
     const indices = parsePageRange(splitRange, pages.length);
     if (indices.length === 0) {
       setToast('Dải trang không hợp lệ. Ví dụ đúng: 1-3, 5');
@@ -703,30 +743,65 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
 
   const isHandActive = activeTool === 'hand' || spacePanning;
 
+  // Dynamic Fit dimensions so portrait AND wide landscape PDFs always fit 100% cleanly at zoom 1
+  const rotNorm = ((currentPage.rotation % 360) + 360) % 360;
+  const pageNatW =
+    rotNorm === 90 || rotNorm === 270
+      ? currentPage.height || 1188
+      : currentPage.width || 840;
+  const pageNatH =
+    rotNorm === 90 || rotNorm === 270
+      ? currentPage.width || 840
+      : currentPage.height || 1188;
+  const availW = Math.max(220, viewportSize.w - 48);
+  const availH = Math.max(220, viewportSize.h - 48);
+  const fitFactor = Math.min(availW / Math.max(1, pageNatW), availH / Math.max(1, pageNatH));
+  const stageDisplayW = Math.max(120, Math.round(pageNatW * fitFactor * editorZoom));
+  const stageDisplayH = Math.max(120, Math.round(pageNatH * fitFactor * editorZoom));
+
+  const centerAndFitView = (resetZoom = true) => {
+    if (resetZoom) setEditorZoom(1);
+    setPanOffset({ x: 0, y: 0 });
+  };
+
   const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isHandActive) return;
+    const isMiddleBtn = e.button === 1;
+    if (!isHandActive && !isMiddleBtn) return;
     const scroller = viewportScrollRef.current;
     if (!scroller) return;
     e.preventDefault();
     scroller.setPointerCapture(e.pointerId);
+    setIsPanDragging(true);
     panDragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
-      origScrollLeft: scroller.scrollLeft,
-      origScrollTop: scroller.scrollTop,
+      origPanX: panOffset.x,
+      origPanY: panOffset.y,
     };
   };
 
   const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const pan = panDragRef.current;
-    const scroller = viewportScrollRef.current;
-    if (!pan || !scroller) return;
-    scroller.scrollLeft = pan.origScrollLeft - (e.clientX - pan.startX);
-    scroller.scrollTop = pan.origScrollTop - (e.clientY - pan.startY);
+    if (!pan) return;
+    setPanOffset({
+      x: pan.origPanX + (e.clientX - pan.startX),
+      y: pan.origPanY + (e.clientY - pan.startY),
+    });
   };
 
   const handleViewportPointerUp = () => {
     panDragRef.current = null;
+    setIsPanDragging(false);
+  };
+
+  const handleMinimapJump = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    setPanOffset({
+      x: Math.round((0.5 - nx) * stageDisplayW),
+      y: Math.round((0.5 - ny) * stageDisplayH),
+    });
   };
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -869,6 +944,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
   };
 
   const handleSaveAndExport = async (syncToFlipbook: boolean) => {
+    if (onCheckQuota && !onCheckQuota('pdf_edit')) return;
     setToast(null);
     setProgress({ percent: 5, label: 'Đang lưu mọi chỉnh sửa vào PDF...' });
     try {
@@ -997,7 +1073,8 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
       {/* SUB-TAB 1: VISUAL ANNOTATOR, NATIVE PDF TEXT EDIT & CIRCULAR MOSAIC */}
       {subTab === 'annotate' && (
         <div className="flex flex-1 overflow-hidden">
-          {/* Left Interactive Page Rail: Drag-Reorder + Insert-Between + Delete */}
+          {/* Left Interactive Page Rail: Drag-Reorder + Insert-Between + Delete (Collapsible!) */}
+          {showLeftRail && (
           <div className="hidden w-40 shrink-0 flex-col border-r border-slate-800 bg-slate-950/75 sm:flex">
             <div className="flex items-center justify-between border-b border-slate-800/80 px-2.5 py-2">
               <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -1150,15 +1227,31 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
               </div>
             </div>
           </div>
+          )}
 
-          {/* Center Interactive Canvas + Zoom & Hand Pan Viewport */}
+          {/* Center Interactive Infinite Free-Pan Canvas + Minimap + Panel Toggles */}
           <div className="flex flex-1 flex-col overflow-hidden bg-slate-950/90">
-            {/* Stage Top Bar: Page Nav + Zoom + Hand Pan */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/75 px-4 py-2 text-xs">
-              <div className="flex items-center gap-2 text-slate-300">
+            {/* Stage Top Bar: Collapsible Panels + Page Nav + Zoom + Infinite Hand Pan + Center Reset */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-900/75 px-3 py-2 text-xs">
+              <div className="flex items-center gap-1.5 text-slate-300">
+                <button
+                  onClick={() => setShowLeftRail((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 transition ${
+                    showLeftRail
+                      ? 'border-slate-700 bg-slate-800 text-slate-200 hover:text-white'
+                      : 'border-violet-400/60 bg-violet-500/20 text-violet-200'
+                  }`}
+                  title={showLeftRail ? 'Thu gọn thanh danh sách trang' : 'Mở thanh danh sách trang'}
+                >
+                  {showLeftRail ? (
+                    <PanelLeftClose className="h-3.5 w-3.5" />
+                  ) : (
+                    <PanelLeftOpen className="h-3.5 w-3.5" />
+                  )}
+                </button>
                 <button
                   onClick={() => setSelectedIndex((i) => Math.max(0, i - 1))}
-                  className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 hover:text-white"
+                  className="rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 hover:text-white"
                 >
                   ← Trước
                 </button>
@@ -1169,14 +1262,14 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
                   onClick={() =>
                     setSelectedIndex((i) => Math.min(pages.length - 1, i + 1))
                   }
-                  className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 hover:text-white"
+                  className="rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 hover:text-white"
                 >
                   Sau →
                 </button>
               </div>
 
-              {/* Zoom & Pan Quick Controls */}
-              <div className="flex items-center gap-1.5">
+              {/* Zoom, Infinite Pan, Center Reset, Minimap & Right Panel Toggle */}
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   onClick={() =>
                     setActiveTool(activeTool === 'hand' ? 'select' : 'hand')
@@ -1186,17 +1279,26 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
                       ? 'border-amber-400 bg-amber-500/20 text-amber-300'
                       : 'border-slate-700 bg-slate-800 text-slate-300 hover:text-white'
                   }`}
-                  title="Công cụ bàn tay kéo ấn phẩm (hoặc giữ phím Space)"
+                  title="Kéo trang tự do không giới hạn (hoặc giữ phím Space / chuột giữa)"
                 >
                   <Hand className="h-3.5 w-3.5" />
-                  Kéo trang
+                  Kéo tự do
                 </button>
 
-                <div className="mx-1 h-4 w-px bg-slate-700" />
+                <button
+                  onClick={() => centerAndFitView(true)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 font-medium text-cyan-200 transition hover:bg-cyan-500/25"
+                  title="Đưa trang về trung tâm & Fit vừa khung nhìn"
+                >
+                  <Crosshair className="h-3.5 w-3.5" />
+                  Về trung tâm
+                </button>
+
+                <div className="mx-0.5 h-4 w-px bg-slate-700" />
 
                 <button
                   onClick={() =>
-                    setEditorZoom((z) => Math.max(0.5, +(z - 0.2).toFixed(2)))
+                    setEditorZoom((z) => Math.max(0.25, +(z - 0.2).toFixed(2)))
                   }
                   className="rounded-lg border border-slate-700 bg-slate-800 p-1 text-slate-300 hover:text-white"
                   title="Thu nhỏ"
@@ -1204,15 +1306,15 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
                   <ZoomOut className="h-3.5 w-3.5" />
                 </button>
                 <button
-                  onClick={() => setEditorZoom(1)}
-                  className="min-w-[48px] rounded-lg px-1.5 py-1 text-center font-semibold text-amber-300 hover:bg-slate-800"
-                  title="Đặt lại 100%"
+                  onClick={() => centerAndFitView(true)}
+                  className="min-w-[46px] rounded-lg px-1.5 py-1 text-center font-semibold text-amber-300 hover:bg-slate-800"
+                  title="Đặt lại 100% Fit & về giữa"
                 >
                   {Math.round(editorZoom * 100)}%
                 </button>
                 <button
                   onClick={() =>
-                    setEditorZoom((z) => Math.min(3, +(z + 0.2).toFixed(2)))
+                    setEditorZoom((z) => Math.min(4, +(z + 0.2).toFixed(2)))
                   }
                   className="rounded-lg border border-slate-700 bg-slate-800 p-1 text-slate-300 hover:text-white"
                   title="Phóng to (hoặc Ctrl + Cuộn chuột)"
@@ -1220,34 +1322,74 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
                   <ZoomIn className="h-3.5 w-3.5" />
                 </button>
                 <button
-                  onClick={() => setEditorZoom(1)}
+                  onClick={() => centerAndFitView(true)}
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 text-slate-300 hover:text-white"
                   title="Fit vừa màn hình"
                 >
                   <Scan className="h-3.5 w-3.5" />
                   Fit
                 </button>
+
+                <button
+                  onClick={() => setShowMinimap((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 transition ${
+                    showMinimap
+                      ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+                      : 'border-slate-700 bg-slate-800 text-slate-400 hover:text-white'
+                  }`}
+                  title="Hiện / Ẩn bản đồ thu nhỏ (Minimap)"
+                >
+                  <MapIcon className="h-3.5 w-3.5" />
+                </button>
+
+                <button
+                  onClick={() => setShowRightPanel((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 transition ${
+                    showRightPanel
+                      ? 'border-slate-700 bg-slate-800 text-slate-200 hover:text-white'
+                      : 'border-violet-400/60 bg-violet-500/20 text-violet-200'
+                  }`}
+                  title={showRightPanel ? 'Thu gọn thanh công cụ phải' : 'Mở thanh công cụ phải'}
+                >
+                  {showRightPanel ? (
+                    <PanelRightClose className="h-3.5 w-3.5" />
+                  ) : (
+                    <PanelRightOpen className="h-3.5 w-3.5" />
+                  )}
+                </button>
               </div>
             </div>
 
-            {/* Scrollable & Pannable Canvas Viewport */}
+            {/* Infinite Free-Pan Canvas Viewport (No Scrollbar Clipping!) */}
             <div
               ref={viewportScrollRef}
               onPointerDown={handleViewportPointerDown}
               onPointerMove={handleViewportPointerMove}
               onPointerUp={handleViewportPointerUp}
+              onPointerCancel={handleViewportPointerUp}
               onWheel={(e) => {
-                if (e.ctrlKey) {
+                if (e.ctrlKey || e.metaKey) {
                   e.preventDefault();
                   setEditorZoom((z) =>
-                    Math.max(0.5, Math.min(3, +(z + (e.deltaY < 0 ? 0.15 : -0.15)).toFixed(2)))
+                    Math.max(
+                      0.25,
+                      Math.min(4, +(z + (e.deltaY < 0 ? 0.15 : -0.15)).toFixed(2))
+                    )
                   );
+                } else {
+                  setPanOffset((prev) => ({
+                    x: prev.x - (e.shiftKey ? e.deltaY : e.deltaX),
+                    y: prev.y - (e.shiftKey ? 0 : e.deltaY),
+                  }));
                 }
               }}
-              className="flex flex-1 items-start justify-center overflow-auto p-6"
+              className="relative flex-1 overflow-hidden select-none"
               style={{
+                backgroundImage:
+                  'radial-gradient(rgba(148, 163, 184, 0.14) 1px, transparent 1px)',
+                backgroundSize: '20px 20px',
                 cursor: isHandActive
-                  ? panDragRef.current
+                  ? isPanDragging
                     ? 'grabbing'
                     : 'grab'
                   : 'default',
@@ -1259,10 +1401,15 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
                 onPointerMove={handleStagePointerMove}
                 onPointerUp={handleStagePointerUp}
                 onPointerLeave={() => setHoverPos(null)}
-                className="relative my-auto inline-block shrink-0 select-none overflow-hidden rounded-lg bg-white shadow-2xl"
+                className="absolute left-1/2 top-1/2 select-none overflow-hidden rounded-lg bg-white shadow-2xl ring-1 ring-white/15"
                 style={{
+                  width: `${stageDisplayW}px`,
+                  height: `${stageDisplayH}px`,
+                  transform: `translate3d(calc(-50% + ${panOffset.x}px), calc(-50% + ${panOffset.y}px), 0)`,
                   cursor: isHandActive
-                    ? 'grab'
+                    ? isPanDragging
+                      ? 'grabbing'
+                      : 'grab'
                     : activeTool === 'text'
                       ? 'text'
                       : activeTool === 'mosaic'
@@ -1272,11 +1419,10 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
                           : 'crosshair',
                 }}
               >
-                {/* Live HTML5 Canvas scaled cleanly by editorZoom */}
+                {/* Live HTML5 Canvas filling dynamic Fit*Zoom stage cleanly */}
                 <canvas
                   ref={liveCanvasRef}
-                  className="block w-auto object-contain"
-                  style={{ height: `${Math.round(70 * editorZoom)}vh` }}
+                  className="block h-full w-full"
                 />
 
               {/* Circular Mosaic Live Brush Cursor Ring */}
@@ -1466,10 +1612,96 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
                 </div>
               )}
               </div>
+
+              {/* Floating Interactive Minimap + Quick Center Reset */}
+              {showMinimap && (() => {
+                const miniMaxW = 148;
+                const miniMaxH = 104;
+                const ratio = pageNatW / Math.max(1, pageNatH);
+                const miniW =
+                  ratio >= miniMaxW / miniMaxH
+                    ? miniMaxW
+                    : Math.round(miniMaxH * ratio);
+                const miniH =
+                  ratio >= miniMaxW / miniMaxH
+                    ? Math.round(miniMaxW / ratio)
+                    : miniMaxH;
+                const visFracW = Math.min(1, viewportSize.w / Math.max(1, stageDisplayW));
+                const visFracH = Math.min(1, viewportSize.h / Math.max(1, stageDisplayH));
+                const centerFracX = 0.5 - panOffset.x / Math.max(1, stageDisplayW);
+                const centerFracY = 0.5 - panOffset.y / Math.max(1, stageDisplayH);
+                const boxLeft = Math.max(
+                  0,
+                  Math.min(1 - visFracW, centerFracX - visFracW / 2)
+                );
+                const boxTop = Math.max(
+                  0,
+                  Math.min(1 - visFracH, centerFracY - visFracH / 2)
+                );
+
+                return (
+                  <div
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="absolute bottom-3 right-3 z-20 rounded-xl border border-slate-700/90 bg-slate-900/92 p-2 shadow-2xl backdrop-blur-md"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px]">
+                      <span className="font-semibold text-slate-300">
+                        Bản đồ ({Math.round(editorZoom * 100)}%)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => centerAndFitView(true)}
+                        className="inline-flex items-center gap-0.5 rounded bg-cyan-500/20 px-1.5 py-0.5 font-semibold text-cyan-300 hover:bg-cyan-500/35"
+                        title="Về trung tâm"
+                      >
+                        <Crosshair className="h-2.5 w-2.5" />
+                        Giữa
+                      </button>
+                    </div>
+                    <div
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        minimapDraggingRef.current = true;
+                        handleMinimapJump(e);
+                      }}
+                      onPointerMove={(e) => {
+                        if (!minimapDraggingRef.current) return;
+                        e.stopPropagation();
+                        handleMinimapJump(e);
+                      }}
+                      onPointerUp={() => {
+                        minimapDraggingRef.current = false;
+                      }}
+                      className="relative cursor-crosshair overflow-hidden rounded border border-slate-600 bg-white"
+                      style={{ width: `${miniW}px`, height: `${miniH}px` }}
+                      title="Nhấp hoặc kéo trên bản đồ để di chuyển nhanh"
+                    >
+                      <img
+                        src={currentPage.imageUrl}
+                        alt="Minimap"
+                        draggable={false}
+                        className="h-full w-full object-contain"
+                        style={{ transform: `rotate(${currentPage.rotation}deg)` }}
+                      />
+                      <div
+                        className="pointer-events-none absolute rounded-sm border-2 border-amber-400 bg-amber-400/20 shadow-[0_0_0_1px_rgba(0,0,0,0.65)]"
+                        style={{
+                          left: `${boxLeft * 100}%`,
+                          top: `${boxTop * 100}%`,
+                          width: `${visFracW * 100}%`,
+                          height: `${visFracH * 100}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           </div>
 
-          {/* Right Tools & Live Inspector Panel */}
+          {/* Right Tools & Live Inspector Panel (Collapsible!) */}
+          {showRightPanel && (
           <div className="w-80 shrink-0 overflow-y-auto border-l border-slate-800 bg-slate-900/95 p-4 text-xs">
             <p className="font-bold uppercase tracking-wider text-violet-300">
               Bộ công cụ chỉnh sửa PDF
@@ -1988,6 +2220,7 @@ export const PdfEditor: React.FC<PdfEditorProps> = ({ doc, onApplyEditedDoc }) =
               )}
             </div>
           </div>
+          )}
         </div>
       )}
 

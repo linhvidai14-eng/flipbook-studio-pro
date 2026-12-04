@@ -179,7 +179,31 @@ function buildFlipbookHtmlShell(params: {
     }
     #book-host {
       display: flex; align-items: center; justify-content: center;
-      filter: drop-shadow(0 20px 38px rgba(0, 0, 0, 0.5));
+      /* NOTE: Never use CSS filter:drop-shadow on #book-host because iOS Zalo WebKit turns child <canvas> black at (0,0)! */
+    }
+    #book-host .stf__wrapper {
+      box-shadow: 0 20px 44px rgba(0, 0, 0, 0.5);
+    }
+    /* Pure Hardware-Accelerated Mobile / iOS Zalo WebView Reader (100% immune to WKWebView canvas black-box bug!) */
+    #mobile-stage {
+      display: none; width: 100%; height: 100%; align-items: center; justify-content: center;
+      position: relative; perspective: 1400px; overflow: hidden; touch-action: pan-y;
+    }
+    #mobile-stage.active { display: flex; }
+    .mob-sheet {
+      display: flex; align-items: center; justify-content: center; gap: 2px;
+      max-width: 100%; max-height: 100%;
+      transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.24s ease;
+      transform-style: preserve-3d; will-change: transform, opacity;
+    }
+    .mob-sheet.turning-next { transform: rotateY(-22deg) translateX(-28px) scale(0.96); opacity: 0.35; }
+    .mob-sheet.turning-prev { transform: rotateY(22deg) translateX(28px) scale(0.96); opacity: 0.35; }
+    .mob-page-box {
+      background: #ffffff; border-radius: 6px; overflow: hidden; position: relative;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48); display: flex; align-items: center; justify-content: center;
+    }
+    .mob-page-box img {
+      display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; object-fit: contain; background: #fff;
     }
     .book-page {
       background: #ffffff; overflow: hidden; position: relative; user-select: none;
@@ -345,6 +369,7 @@ function buildFlipbookHtmlShell(params: {
     <button class="side-nav" id="btn-prev-side" title="Trang trước (←)">‹</button>
     <div id="zoom-stage">
       <div id="book-host"></div>
+      <div id="mobile-stage"></div>
       <div id="coverflow-stage"></div>
     </div>
     <button class="side-nav" id="btn-next-side" title="Trang sau (→)">›</button>
@@ -411,7 +436,10 @@ function buildFlipbookHtmlShell(params: {
       var mainStage = document.getElementById('main-stage');
       var zoomStage = document.getElementById('zoom-stage');
       var bookHost = document.getElementById('book-host');
+      var mobileStage = document.getElementById('mobile-stage');
       var cfStage = document.getElementById('coverflow-stage');
+      var usingMobileSafeEngine = false;
+      var mobTouchStartX = 0;
       var pageInput = document.getElementById('page-input');
       var pageTotal = document.getElementById('page-total');
       var zoomLabel = document.getElementById('zoom-label');
@@ -684,14 +712,81 @@ function buildFlipbookHtmlShell(params: {
         setTimeout(function() { URL.revokeObjectURL(url); }, 1500);
       };
 
+      function isIosOrSmallMobile() {
+        var ua = navigator.userAgent || '';
+        return /iPhone|iPad|iPod|Android|Zalo/i.test(ua) || window.innerWidth < 768 || window.innerHeight < 500;
+      }
+
+      function renderMobileSafeSpread(isDouble, animDir) {
+        mobileStage.innerHTML = '';
+        var padX = window.innerWidth < 768 ? 16 : 64;
+        var padY = window.innerHeight < 500 ? 8 : 18;
+        var availW = Math.max(200, (mainStage.clientWidth || window.innerWidth) - padX);
+        var availH = Math.max(160, (mainStage.clientHeight || (window.innerHeight - 130)) - padY);
+
+        var indices = [currentPage];
+        if (isDouble && PAGES.length > 1) {
+          if (currentStyle === 'book-hard' && currentPage === 0) {
+            indices = [0];
+          } else {
+            var leftIdx = currentStyle === 'book-hard'
+              ? (currentPage % 2 === 1 ? currentPage : currentPage - 1)
+              : (currentPage % 2 === 0 ? currentPage : currentPage - 1);
+            leftIdx = Math.max(0, leftIdx);
+            indices = leftIdx + 1 < PAGES.length ? [leftIdx, leftIdx + 1] : [leftIdx];
+          }
+        }
+
+        var mult = indices.length;
+        var pageH = Math.floor(availH);
+        var pageW = Math.round(pageH * RATIO);
+        if (pageW * mult > availW) {
+          pageW = Math.max(100, Math.floor(availW / mult));
+          pageH = Math.round(pageW / RATIO);
+        }
+
+        var sheet = document.createElement('div');
+        sheet.className = 'mob-sheet';
+        if (animDir === 'next') sheet.classList.add('turning-next');
+        else if (animDir === 'prev') sheet.classList.add('turning-prev');
+
+        indices.forEach(function(pIdx) {
+          var box = document.createElement('div');
+          box.className = 'mob-page-box';
+          box.style.width = pageW + 'px';
+          box.style.height = pageH + 'px';
+          box.innerHTML = '<img src="' + PAGES[pIdx] + '" alt="Trang ' + (pIdx + 1) + '" /><span class="page-badge">' + (pIdx + 1) + '</span>';
+          sheet.appendChild(box);
+        });
+        mobileStage.appendChild(sheet);
+
+        if (animDir) {
+          requestAnimationFrame(function() {
+            sheet.classList.remove('turning-next', 'turning-prev');
+          });
+        }
+      }
+
+      mobileStage.addEventListener('touchstart', function(e) {
+        if (e.touches && e.touches.length === 1) mobTouchStartX = e.touches[0].clientX;
+      }, { passive: true });
+      mobileStage.addEventListener('touchend', function(e) {
+        if (!usingMobileSafeEngine || !e.changedTouches || e.changedTouches.length !== 1) return;
+        var dx = e.changedTouches[0].clientX - mobTouchStartX;
+        if (dx < -40) goNext();
+        else if (dx > 40) goPrev();
+      }, { passive: true });
+
       function mountViewer() {
         if (pageFlip) {
           try { pageFlip.destroy(); } catch (e) {}
           pageFlip = null;
         }
         bookHost.innerHTML = '';
+        mobileStage.innerHTML = '';
+        mobileStage.classList.remove('active');
+        usingMobileSafeEngine = false;
 
-        // Auto-adapt to 1-page on narrow vertical phone screens unless user explicitly picked another style
         var effectiveStyle = currentStyle;
         if (!userPickedStyle && isMobilePortrait() && (effectiveStyle === 'book-hard' || effectiveStyle === 'magazine-soft')) {
           effectiveStyle = 'single-flip';
@@ -709,9 +804,21 @@ function buildFlipbookHtmlShell(params: {
         cfStage.classList.remove('active');
         cfStage.innerHTML = '';
         cfCards = [];
-        bookHost.style.display = 'flex';
 
         var isDouble = (effectiveStyle === 'book-hard' || effectiveStyle === 'magazine-soft');
+
+        // Use pure hardware-accelerated DOM 3D page-turn engine on iOS/Android/Zalo WebViews so it NEVER shows a black canvas box!
+        if (isIosOrSmallMobile()) {
+          usingMobileSafeEngine = true;
+          bookHost.style.display = 'none';
+          mobileStage.classList.add('active');
+          renderMobileSafeSpread(isDouble, null);
+          syncUI(currentPage);
+          applyZoom();
+          return;
+        }
+
+        bookHost.style.display = 'flex';
         var showCover = (effectiveStyle === 'book-hard');
         var dim = computePageSize(isDouble);
 
@@ -757,25 +864,44 @@ function buildFlipbookHtmlShell(params: {
         applyZoom();
       }
 
-      function goToPage(idx) {
+      function goToPage(idx, animDir) {
         var clamped = Math.max(0, Math.min(PAGES.length - 1, idx));
         if (currentStyle === 'cards-3d') {
           if (clamped !== currentPage) playFlipAudio();
           syncUI(clamped);
           updateCoverFlowPositions(0);
+        } else if (usingMobileSafeEngine) {
+          if (clamped !== currentPage) playFlipAudio();
+          var dir = animDir || (clamped > currentPage ? 'next' : 'prev');
+          var effectiveStyle = (!userPickedStyle && isMobilePortrait() && (currentStyle === 'book-hard' || currentStyle === 'magazine-soft')) ? 'single-flip' : currentStyle;
+          var isDouble = (effectiveStyle === 'book-hard' || effectiveStyle === 'magazine-soft');
+          syncUI(clamped);
+          renderMobileSafeSpread(isDouble, dir);
         } else if (pageFlip) {
           pageFlip.flip(clamped);
         }
       }
 
       function goPrev() {
-        if (currentStyle === 'cards-3d') goToPage(currentPage - 1);
-        else if (pageFlip) pageFlip.flipPrev();
+        if (currentStyle === 'cards-3d') { goToPage(currentPage - 1); return; }
+        if (usingMobileSafeEngine) {
+          var effectiveStyle = (!userPickedStyle && isMobilePortrait() && (currentStyle === 'book-hard' || currentStyle === 'magazine-soft')) ? 'single-flip' : currentStyle;
+          var step = (effectiveStyle === 'book-hard' || effectiveStyle === 'magazine-soft') ? 2 : 1;
+          goToPage(currentPage - step, 'prev');
+          return;
+        }
+        if (pageFlip) pageFlip.flipPrev();
       }
 
       function goNext() {
-        if (currentStyle === 'cards-3d') goToPage(currentPage + 1);
-        else if (pageFlip) pageFlip.flipNext();
+        if (currentStyle === 'cards-3d') { goToPage(currentPage + 1); return; }
+        if (usingMobileSafeEngine) {
+          var effectiveStyle = (!userPickedStyle && isMobilePortrait() && (currentStyle === 'book-hard' || currentStyle === 'magazine-soft')) ? 'single-flip' : currentStyle;
+          var step = (effectiveStyle === 'book-hard' || effectiveStyle === 'magazine-soft') ? (currentStyle === 'book-hard' && currentPage === 0 ? 1 : 2) : 1;
+          goToPage(currentPage + step, 'next');
+          return;
+        }
+        if (pageFlip) pageFlip.flipNext();
       }
 
       // Wire style switcher pills

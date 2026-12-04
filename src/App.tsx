@@ -3,15 +3,20 @@ import {
   ArrowLeftRight,
   BookOpen,
   Clock,
+  Crown,
   ExternalLink,
   FileCheck2,
   GitBranch,
   Headphones,
+  KeyRound,
   Languages,
+  LogOut,
   Minimize2,
   PenTool,
+  Shield,
   Sparkles,
   Upload,
+  UserCheck,
   X,
 } from 'lucide-react';
 import type {
@@ -38,6 +43,16 @@ import {
   saveBookToHistory,
   togglePinHistory,
 } from './lib/historyStore';
+import {
+  FEATURE_LABELS,
+  ZALO_GROUP_URL,
+  activateVipKeyForUser,
+  consumeFeatureQuota,
+  getCurrentSession,
+  saveSession,
+  type AppUserAccount,
+  type QuotaFeatureKey,
+} from './lib/authStore';
 import { FlipbookStudio } from './components/FlipbookStudio';
 import { WorkHistory } from './components/WorkHistory';
 import { PdfCompressor } from './components/PdfCompressor';
@@ -46,6 +61,8 @@ import { VisualTranslator } from './components/VisualTranslator';
 import { VoiceStudio } from './components/VoiceStudio';
 import { ContentSummarizer } from './components/ContentSummarizer';
 import { FormatConverter } from './components/FormatConverter';
+import { AuthGate } from './components/AuthGate';
+import { AdminUsersPanel } from './components/AdminUsersPanel';
 
 const GITHUB_REPOS = [
   {
@@ -101,6 +118,20 @@ const GITHUB_REPOS = [
 export function App() {
   const globalUploadRef = useRef<HTMLInputElement>(null);
 
+  // Auth & Quota Session State (shows Welcome Guide + Login/Trial Gate if not signed in)
+  const [currentUser, setCurrentUser] = useState<AppUserAccount | null>(() =>
+    getCurrentSession()
+  );
+  const [quotaModal, setQuotaModal] = useState<{
+    feature: QuotaFeatureKey;
+    limit: number;
+  } | null>(null);
+  const [showVipModal, setShowVipModal] = useState(false);
+  const [vipKeyInput, setVipKeyInput] = useState('');
+  const [vipKeyMsg, setVipKeyMsg] = useState<{ ok: boolean; text: string } | null>(
+    null
+  );
+
   const [activeTab, setActiveTab] = useState<ActiveTab>('flipbook');
   const [doc, setDoc] = useState<BookDocument | null>(null);
   const [historyItems, setHistoryItems] = useState<HistoryEntryMeta[]>([]);
@@ -143,6 +174,49 @@ export function App() {
   useEffect(() => {
     refreshHistory();
   }, []);
+
+  // Show Welcome Guide + Login / Register / Trial / VIP Key gate on first launch
+  if (!currentUser) {
+    return (
+      <AuthGate
+        onAuthenticated={(user) => {
+          setCurrentUser(user);
+          setActiveTab('flipbook');
+        }}
+      />
+    );
+  }
+
+  const handleCheckQuota = (feature: QuotaFeatureKey): boolean => {
+    const check = consumeFeatureQuota(currentUser, feature);
+    if (!check.allowed) {
+      setQuotaModal({ feature, limit: check.limit });
+      return false;
+    }
+    return true;
+  };
+
+  const handleActivateVipInsideApp = (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = activateVipKeyForUser(currentUser, vipKeyInput);
+    if (!res.ok) {
+      setVipKeyMsg({ ok: false, text: res.error });
+    } else {
+      setCurrentUser(res.user);
+      setVipKeyInput('');
+      setVipKeyMsg({
+        ok: true,
+        text: 'Kích hoạt Key VIP thành công! Tài khoản đã mở khóa KHÔNG GIỚI HẠN mọi tính năng.',
+      });
+      setQuotaModal(null);
+    }
+  };
+
+  const handleLogout = () => {
+    saveSession(null);
+    setCurrentUser(null);
+    setActiveTab('flipbook');
+  };
 
   const commitDocument = async (loadedDoc: BookDocument, switchToFlipbook = true) => {
     setDoc(loadedDoc);
@@ -350,6 +424,18 @@ export function App() {
       icon: ArrowLeftRight,
       accent: 'text-cyan-400',
     },
+    // Admin-ONLY User & VIP Key Management Panel (hidden from 'test', 'vip', 'member', 'guest'!)
+    ...(currentUser.role === 'admin'
+      ? [
+          {
+            id: 'admin' as ActiveTab,
+            label: 'Quản Trị User',
+            shortDesc: 'Tài khoản con & Key VIP',
+            icon: Shield,
+            accent: 'text-amber-300',
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -500,6 +586,58 @@ export function App() {
             </button>
           )}
 
+          {/* Active Account Status + VIP Upgrade + Logout */}
+          <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-2.5">
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex min-w-0 items-center gap-1.5">
+                {currentUser.role === 'admin' ? (
+                  <Shield className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                ) : currentUser.dailyLimit === null ? (
+                  <Crown className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                ) : (
+                  <UserCheck className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                )}
+                <span className="hidden truncate text-[11px] font-bold text-white lg:inline">
+                  {currentUser.displayName}
+                </span>
+              </div>
+              <button
+                onClick={handleLogout}
+                className="rounded-lg p-1 text-slate-400 transition hover:bg-rose-500/20 hover:text-rose-300"
+                title="Đăng xuất / Đổi tài khoản"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="mt-1 hidden items-center justify-between gap-1 lg:flex">
+              <span
+                className={`rounded-full px-2 py-0.5 text-[9.5px] font-bold ${
+                  currentUser.dailyLimit === null
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : currentUser.role === 'member'
+                      ? 'bg-sky-500/20 text-sky-300'
+                      : 'bg-amber-500/20 text-amber-300'
+                }`}
+              >
+                {currentUser.dailyLimit === null
+                  ? 'Không giới hạn ∞'
+                  : `${currentUser.dailyLimit} lượt/tính năng/ngày`}
+              </span>
+              {currentUser.dailyLimit !== null && (
+                <button
+                  onClick={() => {
+                    setVipKeyMsg(null);
+                    setShowVipModal(true);
+                  }}
+                  className="inline-flex items-center gap-0.5 text-[10px] font-bold text-amber-300 hover:underline"
+                >
+                  <KeyRound className="h-2.5 w-2.5" />
+                  Nhập Key
+                </button>
+              )}
+            </div>
+          </div>
+
           <button
             onClick={() => setShowCreditsModal(true)}
             className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-2.5 py-2 text-[11px] text-slate-400 transition hover:border-slate-700 hover:text-white"
@@ -536,6 +674,7 @@ export function App() {
             jumpToPageRequest={jumpToPageRequest}
             recentHistory={historyItems}
             onQuickOpenHistory={handleOpenFromHistory}
+            onCheckQuota={handleCheckQuota}
           />
         )}
 
@@ -557,11 +696,16 @@ export function App() {
           <PdfCompressor
             doc={doc}
             onOpenCompressedInFlipbook={handleOpenCompressedInFlipbook}
+            onCheckQuota={handleCheckQuota}
           />
         )}
 
         {activeTab === 'editor' && (
-          <PdfEditor doc={doc} onApplyEditedDoc={handleApplyEditedDoc} />
+          <PdfEditor
+            doc={doc}
+            onApplyEditedDoc={handleApplyEditedDoc}
+            onCheckQuota={handleCheckQuota}
+          />
         )}
 
         {activeTab === 'translator' && (
@@ -570,6 +714,7 @@ export function App() {
             onOpenTranslatedBook={(translatedDoc) => {
               commitDocument(translatedDoc, true);
             }}
+            onCheckQuota={handleCheckQuota}
           />
         )}
 
@@ -578,6 +723,7 @@ export function App() {
             doc={doc}
             initialMode={voiceLaunch.mode}
             initialSource={voiceLaunch.source}
+            onCheckQuota={handleCheckQuota}
           />
         )}
 
@@ -602,7 +748,12 @@ export function App() {
             onLoadConvertedBook={(newDoc) => {
               commitDocument(newDoc, true);
             }}
+            onCheckQuota={handleCheckQuota}
           />
+        )}
+
+        {activeTab === 'admin' && currentUser.role === 'admin' && (
+          <AdminUsersPanel />
         )}
       </main>
 
@@ -635,6 +786,102 @@ export function App() {
               />
             </div>
             <p className="mt-1.5 text-xs text-slate-400">{loadingState.percent}%</p>
+          </div>
+        </div>
+      )}
+
+      {/* Quota Reached / VIP Key Upgrade Modal */}
+      {(quotaModal || showVipModal) && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-amber-500/40 bg-slate-900 p-6 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/20 text-amber-400">
+                  <Crown className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-white">
+                    {quotaModal
+                      ? 'Đã Hết Lượt Miễn Phí Hôm Nay'
+                      : 'Kích Hoạt Key VIP Không Giới Hạn'}
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    {quotaModal
+                      ? `Tính năng "${FEATURE_LABELS[quotaModal.feature]}" giới hạn ${quotaModal.limit} lần/ngày ở gói hiện tại.`
+                      : 'Nhập mã Key từ nhóm Zalo cộng đồng để mở khóa toàn bộ tính năng.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => {
+                  setQuotaModal(null);
+                  setShowVipModal(false);
+                }}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3 text-xs">
+              {currentUser.role === 'guest' && (
+                <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-sky-200">
+                  <p className="font-bold">✨ Mẹo: Đăng ký tài khoản miễn phí</p>
+                  <p className="mt-0.5 text-[11px] text-sky-200/80">
+                    Nâng ngay từ 3 lượt/ngày lên <strong>10 lượt / tính năng / ngày</strong>!
+                  </p>
+                  <button
+                    onClick={handleLogout}
+                    className="mt-2 rounded-lg bg-sky-500 px-3 py-1.5 font-bold text-slate-950 hover:bg-sky-400"
+                  >
+                    Đăng ký tài khoản ngay
+                  </button>
+                </div>
+              )}
+
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3">
+                <p className="font-bold text-amber-300">
+                  🔑 Mở khóa KHÔNG GIỚI HẠN bằng Key nhóm Zalo
+                </p>
+                <p className="mt-1 text-[11px] text-slate-300">
+                  Tham gia nhóm Zalo chính thức để nhận Key VIP miễn phí & cập nhật bản mới:
+                </p>
+                <a
+                  href={ZALO_GROUP_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-500 to-blue-600 px-3 py-2 font-bold text-white transition hover:brightness-110"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Vào Nhóm Zalo Nhận Key VIP
+                </a>
+              </div>
+
+              <form onSubmit={handleActivateVipInsideApp} className="space-y-2">
+                <input
+                  type="text"
+                  value={vipKeyInput}
+                  onChange={(e) => setVipKeyInput(e.target.value)}
+                  placeholder="Nhập mã Key VIP (VD: FLIPBOOK-VIP-2026)"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm font-semibold uppercase tracking-wider text-amber-300 outline-none focus:border-amber-400"
+                />
+                {vipKeyMsg && (
+                  <p
+                    className={`text-[11px] font-medium ${
+                      vipKeyMsg.ok ? 'text-emerald-300' : 'text-rose-300'
+                    }`}
+                  >
+                    {vipKeyMsg.text}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  className="w-full rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 py-2.5 text-xs font-bold text-slate-950 transition hover:brightness-110"
+                >
+                  Kích Hoạt Key VIP Không Giới Hạn
+                </button>
+              </form>
+            </div>
           </div>
         </div>
       )}

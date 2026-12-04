@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookMarked,
   Clock,
@@ -11,6 +11,7 @@ import {
   Radio,
   Send,
   Sparkles,
+  Square,
   Tag,
   Volume2,
   Wand2,
@@ -24,8 +25,12 @@ import {
   StaticHostTtsError,
   playExpressiveOnlineBeats,
   synthesizeVoiceAudio,
+  type OnlineLiveController,
 } from '../lib/ttsEngine';
-import { parseExpressiveBeats } from '../lib/speechOptimizer';
+import {
+  autoTagForeignPhrases,
+  parseExpressiveBeats,
+} from '../lib/speechOptimizer';
 import { downloadBlob } from '../lib/pdfEngine';
 
 interface ContentSummarizerProps {
@@ -43,13 +48,40 @@ export const ContentSummarizer: React.FC<ContentSummarizerProps> = ({
   const [copied, setCopied] = useState(false);
   const [showFullText, setShowFullText] = useState(false);
 
-  // Built-in summary audio playback state
+  // Built-in summary audio playback state (supports click-again to STOP cleanly!)
   const [audioLoading, setAudioLoading] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
   const [summaryAudio, setSummaryAudio] = useState<{
     url: string;
     blob: Blob;
   } | null>(null);
   const [audioError, setAudioError] = useState<string | null>(null);
+  const liveCtrlRef = useRef<OnlineLiveController | null>(null);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+
+  const stopSummarySpeech = () => {
+    if (liveCtrlRef.current) {
+      liveCtrlRef.current.stop();
+      liveCtrlRef.current = null;
+    }
+    if (audioElRef.current) {
+      audioElRef.current.pause();
+      audioElRef.current.currentTime = 0;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    setIsSpeaking(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (liveCtrlRef.current) liveCtrlRef.current.stop();
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
 
   // Optional Gemini AI panel
   const [apiKey, setApiKey] = useState(() => localStorage.getItem('fb_gemini_key') || '');
@@ -131,15 +163,23 @@ export const ContentSummarizer: React.FC<ContentSummarizerProps> = ({
   };
 
   const handlePlaySummaryAudio = async () => {
+    // Toggle: clicking again while speaking stops playback immediately!
+    if (isSpeaking) {
+      stopSummarySpeech();
+      return;
+    }
+    stopSummarySpeech();
     setAudioLoading(true);
     setAudioError(null);
+    const rawSpeechText = [
+      `Tóm tắt nội dung tài liệu ${doc.title}.`,
+      summary.executiveSummary,
+      ...summary.keyPoints.slice(0, 4).map((p) => p.text),
+    ].join(' ');
+    const speechText = autoTagForeignPhrases(rawSpeechText);
+
     try {
       if (summaryAudio?.url) URL.revokeObjectURL(summaryAudio.url);
-      const speechText = [
-        `Tóm tắt nội dung tài liệu ${doc.title}.`,
-        summary.executiveSummary,
-        ...summary.keyPoints.slice(0, 4).map((p) => p.text),
-      ].join(' ');
 
       const res = await synthesizeVoiceAudio(speechText, {
         langCode: 'vi',
@@ -150,13 +190,9 @@ export const ContentSummarizer: React.FC<ContentSummarizerProps> = ({
         pitchShift: 0,
       });
       setSummaryAudio({ url: res.audioUrl, blob: res.audioBlob });
+      setIsSpeaking(true);
     } catch (err) {
       if (err instanceof StaticHostTtsError) {
-        const speechText = [
-          `Tóm tắt nội dung tài liệu ${doc.title}.`,
-          summary.executiveSummary,
-          ...summary.keyPoints.slice(0, 4).map((p) => p.text),
-        ].join(' ');
         const beats = parseExpressiveBeats(speechText).map((b) => ({
           text: b.text,
           gender: 'female' as const,
@@ -164,7 +200,8 @@ export const ContentSummarizer: React.FC<ContentSummarizerProps> = ({
           pitchDeltaHz: b.pitchDeltaHz,
           pauseAfterMs: b.pauseAfterMs,
         }));
-        playExpressiveOnlineBeats({
+        setIsSpeaking(true);
+        liveCtrlRef.current = playExpressiveOnlineBeats({
           beats,
           config: {
             langCode: 'vi',
@@ -173,6 +210,10 @@ export const ContentSummarizer: React.FC<ContentSummarizerProps> = ({
             style: 'natural',
             speed: 1.12,
             pitchShift: 0,
+          },
+          onDone: () => {
+            liveCtrlRef.current = null;
+            setIsSpeaking(false);
           },
         });
         return;
@@ -320,10 +361,22 @@ export const ContentSummarizer: React.FC<ContentSummarizerProps> = ({
               <button
                 onClick={handlePlaySummaryAudio}
                 disabled={audioLoading}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-500 px-3 py-1.5 font-bold text-white transition hover:bg-rose-400 disabled:opacity-50"
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 font-bold text-white transition disabled:opacity-50 ${
+                  isSpeaking
+                    ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                    : 'bg-rose-500 hover:bg-rose-400'
+                }`}
               >
-                <Volume2 className="h-3.5 w-3.5" />
-                {audioLoading ? 'Đang tạo giọng đọc...' : 'Nghe Tóm Tắt'}
+                {isSpeaking ? (
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5" />
+                )}
+                {audioLoading
+                  ? 'Đang tạo giọng đọc...'
+                  : isSpeaking
+                    ? 'Dừng Đọc Tóm Tắt'
+                    : 'Nghe Tóm Tắt'}
               </button>
               <button
                 onClick={() => onOpenVoiceStudio?.('podcast')}
@@ -346,9 +399,13 @@ export const ContentSummarizer: React.FC<ContentSummarizerProps> = ({
           {summaryAudio && (
             <div className="mt-4 flex flex-wrap items-center gap-3 rounded-xl border border-rose-500/30 bg-slate-950/80 p-3">
               <audio
+                ref={audioElRef}
                 src={summaryAudio.url}
                 controls
                 autoPlay
+                onPlay={() => setIsSpeaking(true)}
+                onPause={() => setIsSpeaking(false)}
+                onEnded={() => setIsSpeaking(false)}
                 className="h-9 flex-1 min-w-[220px]"
               />
               <button

@@ -406,7 +406,7 @@ export async function loadPptxToBook(
             ctx.restore();
           }
 
-          // Text body inside shape
+          // Text body inside shape — measure, auto-fit to exact box (dw, dh), and clip strictly to prevent overlap!
           const txBody = findDirectChild(node, 'txBody');
           if (txBody) {
             const nvSpPr = findDirectChild(node, 'nvSpPr');
@@ -414,28 +414,63 @@ export async function loadPptxToBook(
             const phType = ph?.getAttribute('type') || '';
             const isTitle = phType === 'title' || phType === 'ctrTitle';
 
-            const paragraphs = findDirectChild(txBody, 'p')
-              ? Array.from(txBody.children).filter((c) => getLocalName(c) === 'p')
-              : [];
+            const bodyPr = findDirectChild(txBody, 'bodyPr');
+            const normAutofit = bodyPr ? findDirectChild(bodyPr, 'normAutofit') : null;
+            const autofitScale = normAutofit?.getAttribute('fontScale')
+              ? Math.max(0.45, Math.min(1, Number(normAutofit.getAttribute('fontScale')) / 100000))
+              : 1;
+            const lInsPx = bodyPr?.getAttribute('lIns')
+              ? Number(bodyPr.getAttribute('lIns')) * scaleX
+              : Math.min(14, dw * 0.03);
+            const rInsPx = bodyPr?.getAttribute('rIns')
+              ? Number(bodyPr.getAttribute('rIns')) * scaleX
+              : Math.min(14, dw * 0.03);
+            const tInsPx = bodyPr?.getAttribute('tIns')
+              ? Number(bodyPr.getAttribute('tIns')) * scaleY
+              : Math.min(8, dh * 0.05);
+            const bInsPx = bodyPr?.getAttribute('bIns')
+              ? Number(bodyPr.getAttribute('bIns')) * scaleY
+              : Math.min(8, dh * 0.05);
+            const anchor = bodyPr?.getAttribute('anchor') || 't';
 
-            const padX = Math.min(24, dw * 0.05);
-            const padY = Math.min(18, dh * 0.08);
-            let cursorY = dy + padY;
-            const maxTextW = Math.max(80, dw - padX * 2);
+            const paragraphs = Array.from(txBody.children).filter(
+              (c) => getLocalName(c) === 'p'
+            );
+
+            // Step 1: Parse all paragraphs with accurate default font sizes
+            interface ParsedPara {
+              text: string;
+              algn: CanvasTextAlign;
+              fontPx: number;
+              isBold: boolean;
+              isItalic: boolean;
+              color: string;
+              spcAftPx: number;
+            }
+            const parsedParas: ParsedPara[] = [];
 
             for (const p of paragraphs) {
               const pPr = findDirectChild(p, 'pPr');
-              const algn = pPr?.getAttribute('algn') || (phType === 'ctrTitle' ? 'ctr' : 'l');
+              const algnRaw = pPr?.getAttribute('algn') || (phType === 'ctrTitle' ? 'ctr' : 'l');
+              const algn: CanvasTextAlign =
+                algnRaw === 'ctr' ? 'center' : algnRaw === 'r' ? 'right' : 'left';
               const hasBullet =
                 Boolean(pPr && findDirectChild(pPr, 'buChar')) ||
                 Boolean(pPr && findDirectChild(pPr, 'buAutoNum'));
+              const defRPr = pPr ? findDirectChild(pPr, 'defRPr') : null;
+              const defSz = defRPr?.getAttribute('sz')
+                ? Number(defRPr.getAttribute('sz')) / 100
+                : null;
 
               const runs = Array.from(p.children).filter((c) => getLocalName(c) === 'r');
               let paraText = '';
-              let fontSizePt = isTitle ? 34 : 18;
+              // Use tighter default (13pt for body/bullets instead of oversized 18pt so bullets never collide!)
+              let fontSizePt = defSz || (isTitle ? 30 : 13.5);
+              let foundExplicitSz = Boolean(defSz);
               let isBold = isTitle;
               let isItalic = false;
-              let textColor = fillHex && isDarkHex(fillHex) ? '#ffffff' : themeColors.dk1 || '#0f172a';
+              let textColor =
+                fillHex && isDarkHex(fillHex) ? '#ffffff' : themeColors.dk1 || '#0f172a';
 
               for (const r of runs) {
                 const tEl = findDirectChild(r, 't');
@@ -443,7 +478,11 @@ export async function loadPptxToBook(
                 const rPr = findDirectChild(r, 'rPr');
                 if (rPr) {
                   const szAttr = rPr.getAttribute('sz');
-                  if (szAttr) fontSizePt = Math.max(10, Number(szAttr) / 100);
+                  if (szAttr) {
+                    const pt = Math.max(8, Number(szAttr) / 100);
+                    fontSizePt = foundExplicitSz ? Math.min(fontSizePt, pt) : pt;
+                    foundExplicitSz = true;
+                  }
                   if (rPr.getAttribute('b') === '1') isBold = true;
                   if (rPr.getAttribute('i') === '1') isItalic = true;
                   const rFill = findDirectChild(rPr, 'solidFill');
@@ -453,37 +492,85 @@ export async function loadPptxToBook(
               }
 
               const trimmed = paraText.trim();
-              if (!trimmed) {
-                cursorY += fontSizePt * ptToPx * 0.55;
-                continue;
-              }
+              if (!trimmed) continue;
               slideTexts.push(trimmed);
 
               const displayText = hasBullet ? `• ${trimmed}` : trimmed;
-              const fontPx = Math.max(14, Math.min(82, Math.round(fontSizePt * ptToPx)));
-              const lineH = fontPx * 1.28;
+              const fontPx = Math.max(
+                10,
+                Math.min(76, Math.round(fontSizePt * ptToPx * autofitScale))
+              );
+              parsedParas.push({
+                text: displayText,
+                algn,
+                fontPx,
+                isBold,
+                isItalic,
+                color: textColor,
+                spcAftPx: Math.round(fontPx * 0.24),
+              });
+            }
+
+            if (parsedParas.length > 0) {
+              const maxTextW = Math.max(40, dw - lInsPx - rInsPx);
+              const maxTextH = Math.max(16, dh - tInsPx - bInsPx);
+
+              // Step 2: Measure & auto-shrink scaleFactor so text ALWAYS fits neatly inside (dw, dh) with ZERO overlap!
+              const layoutAtScale = (sf: number) => {
+                let totalH = 0;
+                const laidOut = parsedParas.map((pp) => {
+                  const fPx = Math.max(9, Math.round(pp.fontPx * sf));
+                  const lh = Math.round(fPx * 1.24);
+                  ctx.font = `${pp.isItalic ? 'italic ' : ''}${pp.isBold ? '700 ' : '400 '}${fPx}px "Be Vietnam Pro", "Segoe UI", Arial, sans-serif`;
+                  const lines = wrapTextLines(ctx, pp.text, maxTextW);
+                  const gap = Math.round(pp.spcAftPx * sf);
+                  totalH += lines.length * lh + gap;
+                  return { pp, fPx, lh, lines, gap };
+                });
+                return { totalH, laidOut };
+              };
+
+              let scaleFit = 1.0;
+              let measured = layoutAtScale(scaleFit);
+              while (measured.totalH > maxTextH * 1.04 && scaleFit > 0.56) {
+                scaleFit = +(scaleFit - 0.06).toFixed(2);
+                measured = layoutAtScale(scaleFit);
+              }
+
+              // Vertical anchor alignment (top / middle / bottom)
+              let cursorY = dy + tInsPx;
+              if (anchor === 'ctr' && measured.totalH < maxTextH) {
+                cursorY = dy + tInsPx + (maxTextH - measured.totalH) / 2;
+              } else if (anchor === 'b' && measured.totalH < maxTextH) {
+                cursorY = dy + dh - bInsPx - measured.totalH;
+              }
+
+              // Step 3: Clip strictly to shape bounds so text NEVER bleeds over adjacent elements!
               ctx.save();
-              ctx.font = `${isItalic ? 'italic ' : ''}${isBold ? '700 ' : '400 '}${fontPx}px "Be Vietnam Pro", system-ui, sans-serif`;
-              ctx.fillStyle = textColor;
-              ctx.textBaseline = 'top';
-              ctx.textAlign =
-                algn === 'ctr' ? 'center' : algn === 'r' ? 'right' : 'left';
+              ctx.beginPath();
+              ctx.rect(dx - 2, dy - 2, dw + 4, dh + 4);
+              ctx.clip();
 
-              const drawX =
-                algn === 'ctr'
-                  ? dx + dw / 2
-                  : algn === 'r'
-                    ? dx + dw - padX
-                    : dx + padX;
+              for (const item of measured.laidOut) {
+                ctx.font = `${item.pp.isItalic ? 'italic ' : ''}${item.pp.isBold ? '700 ' : '400 '}${item.fPx}px "Be Vietnam Pro", "Segoe UI", Arial, sans-serif`;
+                ctx.fillStyle = item.pp.color;
+                ctx.textBaseline = 'top';
+                ctx.textAlign = item.pp.algn;
 
-              const lines = wrapTextLines(ctx, displayText, maxTextW);
-              for (const line of lines) {
-                if (cursorY > dy + dh + 60) break;
-                ctx.fillText(line, drawX, cursorY);
-                cursorY += lineH;
+                const drawX =
+                  item.pp.algn === 'center'
+                    ? dx + dw / 2
+                    : item.pp.algn === 'right'
+                      ? dx + dw - rInsPx
+                      : dx + lInsPx;
+
+                for (const line of item.lines) {
+                  ctx.fillText(line, drawX, cursorY);
+                  cursorY += item.lh;
+                }
+                cursorY += item.gap;
               }
               ctx.restore();
-              cursorY += fontPx * 0.25;
             }
           }
           continue;

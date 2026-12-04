@@ -28,17 +28,20 @@ import {
   loadTextDocumentToBook,
 } from '../lib/pdfEngine';
 import { loadPptxToBook } from '../lib/pptxEngine';
+import type { QuotaFeatureKey } from '../lib/authStore';
 
 interface FormatConverterProps {
   doc: BookDocument | null;
   settings: FlipbookSettings;
   onLoadConvertedBook: (newDoc: BookDocument) => void;
+  onCheckQuota?: (feature: QuotaFeatureKey) => boolean;
 }
 
 export const FormatConverter: React.FC<FormatConverterProps> = ({
   doc,
   settings,
   onLoadConvertedBook,
+  onCheckQuota,
 }) => {
   const imgInputRef = useRef<HTMLInputElement>(null);
   const docInputRef = useRef<HTMLInputElement>(null);
@@ -59,6 +62,7 @@ export const FormatConverter: React.FC<FormatConverterProps> = ({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
   const runTask = async (fn: () => Promise<void>, doneText: string) => {
+    if (onCheckQuota && !onCheckQuota('convert')) return;
     setStatusMsg(null);
     try {
       await fn();

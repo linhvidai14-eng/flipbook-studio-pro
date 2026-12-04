@@ -1,6 +1,10 @@
 import type { BookDocument } from '../types';
 import { analyzeAndSummarize } from './summarizerEngine';
-import { parseExpressiveBeats } from './speechOptimizer';
+import {
+  autoTagForeignPhrases,
+  parseExpressiveBeats,
+  splitLanguageChunks,
+} from './speechOptimizer';
 import type { PersonalVoiceProfile } from './voiceProfileStore';
 
 export type VoiceGender = 'female' | 'male';
@@ -102,7 +106,26 @@ export interface VoiceConfig {
   cloneServerUrl?: string;
   elevenLabsApiKey?: string;
   geminiApiKey?: string;
+  fptApiKey?: string;
 }
+
+export const FPT_REGIONAL_VOICES: Record<
+  VietnamRegion,
+  { female: { id: string; label: string }; male: { id: string; label: string } }
+> = {
+  north: {
+    female: { id: 'banmai', label: 'Ban Mai (Nữ Miền Bắc)' },
+    male: { id: 'leminh', label: 'Lê Minh (Nam Miền Bắc)' },
+  },
+  central: {
+    female: { id: 'myan', label: 'Mỹ An (Nữ Miền Trung - Huế)' },
+    male: { id: 'giahuy', label: 'Gia Huy (Nam Miền Trung - Huế)' },
+  },
+  south: {
+    female: { id: 'lannhi', label: 'Lan Nhi (Nữ Miền Nam - Sài Gòn)' },
+    male: { id: 'minhquang', label: 'Minh Quang (Nam Miền Nam - Sài Gòn)' },
+  },
+};
 
 export interface PodcastTurn {
   id: string;
@@ -192,6 +215,62 @@ export class StaticHostTtsError extends Error {
     super('STATIC_HOST_NO_BACKEND');
     this.name = 'StaticHostTtsError';
   }
+}
+
+export async function fetchFptRegionalAudio(params: {
+  text: string;
+  apiKey: string;
+  region: VietnamRegion;
+  gender: VoiceGender;
+  speed?: number;
+}): Promise<{ arrayBuffer: ArrayBuffer; engine: string }> {
+  const voiceObj = FPT_REGIONAL_VOICES[params.region][params.gender];
+  const res = await fetch('/api/fpt-tts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      apiKey: params.apiKey.trim(),
+      voice: voiceObj.id,
+      speed: params.speed ?? 1.05,
+      text: params.text,
+    }),
+  });
+  if (res.ok && (res.headers.get('Content-Type') || '').includes('audio')) {
+    return {
+      arrayBuffer: await res.arrayBuffer(),
+      engine: `fpt-ai-${voiceObj.id}`,
+    };
+  }
+  // Direct browser call attempt (works if FPT.AI returns CORS headers or proxy unavailable)
+  const fptSpeed = Math.max(-3, Math.min(3, Math.round(((params.speed ?? 1.05) - 1) * 5)));
+  const directRes = await fetch('https://api.fpt.ai/hmi/tts/v5', {
+    method: 'POST',
+    headers: {
+      'api-key': params.apiKey.trim(),
+      voice: voiceObj.id,
+      speed: String(fptSpeed),
+    },
+    body: params.text,
+  });
+  const initJson = (await directRes.json()) as {
+    error?: number;
+    async?: string;
+    message?: string;
+  };
+  if (!directRes.ok || initJson.error !== 0 || !initJson.async) {
+    throw new Error(initJson.message || `FPT.AI TTS lỗi (${directRes.status})`);
+  }
+  for (let tries = 0; tries < 14; tries++) {
+    await new Promise((r) => setTimeout(r, tries === 0 ? 700 : 850));
+    const poll = await fetch(initJson.async);
+    if (poll.ok) {
+      const arr = await poll.arrayBuffer();
+      if (arr.byteLength > 512) {
+        return { arrayBuffer: arr, engine: `fpt-ai-${voiceObj.id}` };
+      }
+    }
+  }
+  throw new Error('FPT.AI TTS phản hồi quá chậm, vui lòng thử lại.');
 }
 
 // Call our Vite /api/tts endpoint (Microsoft Edge Neural TTS first -> Google Neural fallback)
@@ -363,23 +442,59 @@ export function playExpressiveOnlineBeats(params: {
     }
   };
 
-  const pickBestBrowserVoice = (gender: VoiceGender): SpeechSynthesisVoice | null => {
+  const isMaleVoiceName = (name: string) =>
+    /(\ban\b|namminh|\bnam\b|\bmale\b|andrew|ryan|david|mark|guy|christopher|george|daniel|james|eric|roger|steffan|leminh|giahuy|minhquang)/i.test(
+      name
+    );
+  const isFemaleVoiceName = (name: string) =>
+    /(hoaimy|hoài my|\bfemale\b|emma|sonia|zira|jenny|aria|samantha|victoria|ava|libby|linh|banmai|myan|lannhi|google tiếng việt)/i.test(
+      name
+    );
+
+  const pickBestBrowserVoice = (
+    gender: VoiceGender,
+    targetLangCode: string
+  ): SpeechSynthesisVoice | null => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
     const voices = window.speechSynthesis.getVoices();
-    const targetPrefix = config.langCode.toLowerCase().split('-')[0];
+    const targetPrefix = targetLangCode.toLowerCase().split('-')[0];
     const matching = voices.filter((v) =>
       v.lang.toLowerCase().startsWith(targetPrefix)
     );
     if (matching.length === 0) return null;
 
-    // Prefer Microsoft Online Natural voices (Edge on Windows ships HoaiMy & NamMinh Natural natively!)
-    const genderHint = gender === 'male' ? /(namminh|male|andrew|ryan|an|nam)/i : /(hoaimy|female|emma|sonia|linh|nu|my)/i;
-    const naturalGender = matching.find(
-      (v) => /natural|online|google/i.test(v.name) && genderHint.test(v.name)
+    if (gender === 'female') {
+      // Strictly exclude male voices like Windows "Microsoft An - Vietnamese" when Female is selected!
+      const femaleNatural = matching.find(
+        (v) =>
+          /natural|online|google/i.test(v.name) &&
+          isFemaleVoiceName(v.name) &&
+          !isMaleVoiceName(v.name)
+      );
+      if (femaleNatural) return femaleNatural;
+
+      const femaleAny = matching.find(
+        (v) => isFemaleVoiceName(v.name) && !isMaleVoiceName(v.name)
+      );
+      if (femaleAny) return femaleAny;
+
+      // For Vietnamese on Windows/Chrome where only male "Microsoft An" exists locally,
+      // return null so we cleanly route to Google TTS <audio> (crisp Female Vietnamese voice!)
+      if (targetPrefix === 'vi') return null;
+
+      const nonMale = matching.find((v) => !isMaleVoiceName(v.name));
+      return nonMale || null;
+    }
+
+    // Male voice preference
+    const maleNatural = matching.find(
+      (v) => /natural|online|google/i.test(v.name) && isMaleVoiceName(v.name)
     );
-    if (naturalGender) return naturalGender;
-    const anyNatural = matching.find((v) => /natural|online|google/i.test(v.name));
-    if (anyNatural) return anyNatural;
+    if (maleNatural) return maleNatural;
+    const maleAny = matching.find(
+      (v) => isMaleVoiceName(v.name) && !isFemaleVoiceName(v.name)
+    );
+    if (maleAny) return maleAny;
     return matching[0];
   };
 
@@ -396,8 +511,14 @@ export function playExpressiveOnlineBeats(params: {
     return out;
   };
 
-  const playViaGoogleAudioElement = (text: string, rate: number): Promise<void> =>
+  const playViaGoogleAudioElement = (
+    text: string,
+    rate: number,
+    targetLangCode: string
+  ): Promise<void> =>
     new Promise((resolve) => {
+      const targetLangObj =
+        TTS_LANGUAGES.find((l) => l.code === targetLangCode) || langObj;
       const parts = splitShort(text, 165);
       let idx = 0;
       const next = () => {
@@ -409,9 +530,9 @@ export function playExpressiveOnlineBeats(params: {
         const audio = new Audio();
         audio.setAttribute('referrerpolicy', 'no-referrer');
         audio.src = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(
-          langObj.googleCode
+          targetLangObj.googleCode
         )}&q=${encodeURIComponent(part)}`;
-        audio.playbackRate = Math.max(0.85, Math.min(1.5, rate * 1.08));
+        audio.playbackRate = Math.max(0.85, Math.min(1.5, rate * 1.06));
         activeAudio = audio;
         audio.onended = () => next();
         audio.onerror = () => next();
@@ -445,27 +566,40 @@ export function playExpressiveOnlineBeats(params: {
     for (let i = 0; i < beats.length; i++) {
       if (cancelled) break;
       const b = beats[i];
+      const displayPreview = b.text.replace(/\[(en|ja|zh|ko|fr)\s*:\s*([^\]]+)\]/gi, '$2');
       onBeatChange?.(
         i + 1,
         beats.length,
-        b.speakerName ? `${b.speakerName}: ${b.text.slice(0, 60)}` : b.text.slice(0, 75)
+        b.speakerName
+          ? `${b.speakerName}: ${displayPreview.slice(0, 60)}`
+          : displayPreview.slice(0, 75)
       );
 
       const beatRate = Math.max(0.85, Math.min(1.45, config.speed * b.rateMultiplier));
-      const voice = pickBestBrowserVoice(b.gender);
       const basePitch = 1 + config.pitchShift * 0.05 + b.pitchDeltaHz * 0.008;
 
-      if (voice) {
-        await playViaSpeechSynthesis(
-          b.text,
-          voice,
-          beatRate,
-          b.gender === 'male' && !/nam|male|andrew/i.test(voice.name)
-            ? basePitch - 0.18
-            : basePitch
-        );
-      } else {
-        await playViaGoogleAudioElement(b.text, beatRate);
+      // Auto-tag English/foreign words if reading Vietnamese so code-switching works even without manual tags!
+      const preparedText =
+        config.langCode === 'vi' && !/\[en\s*:/i.test(b.text)
+          ? autoTagForeignPhrases(b.text)
+          : b.text;
+      const langChunks = splitLanguageChunks(preparedText, config.langCode);
+
+      for (const chunk of langChunks) {
+        if (cancelled) break;
+        const voice = pickBestBrowserVoice(b.gender, chunk.lang);
+        if (voice) {
+          const needsPitchDrop =
+            b.gender === 'male' && !isMaleVoiceName(voice.name);
+          await playViaSpeechSynthesis(
+            chunk.text,
+            voice,
+            chunk.lang.startsWith('en') ? Math.max(0.9, beatRate * 0.96) : beatRate,
+            needsPitchDrop ? basePitch - 0.18 : basePitch
+          );
+        } else {
+          await playViaGoogleAudioElement(chunk.text, beatRate, chunk.lang);
+        }
       }
 
       if (!cancelled && b.pauseAfterMs > 0) {
@@ -735,23 +869,46 @@ export async function synthesizeVoiceAudio(
     const beatRate = Math.max(0.75, Math.min(1.55, baseRate * beat.rateMultiplier));
     const beatPitchHz = basePitchHz + beat.pitchDeltaHz;
 
-    const { arrayBuffer, engine } = await fetchRawTtsAudio({
-      text: beat.text,
-      langCode: config.langCode,
-      gender: effectiveGender,
-      rate: beatRate,
-      pitchHz: beatPitchHz,
-    });
-    usedEngine = engine;
-    const decoded = await decodeAudioSafe(arrayBuffer);
-    const mastered = await applyStudioMaster(
-      decoded,
-      engine,
-      config,
-      beatRate,
-      beatPitchHz
-    );
-    renderedSegments.push({ buffer: mastered, pauseMs: beat.pauseAfterMs });
+    const preparedBeatText =
+      config.langCode === 'vi' && !/\[en\s*:/i.test(beat.text)
+        ? autoTagForeignPhrases(beat.text)
+        : beat.text;
+    const subChunks = splitLanguageChunks(preparedBeatText, config.langCode);
+
+    for (let cIdx = 0; cIdx < subChunks.length; cIdx++) {
+      const sub = subChunks[cIdx];
+      const isLastSub = cIdx === subChunks.length - 1;
+      const useFpt = Boolean(config.fptApiKey?.trim()) && sub.lang === 'vi';
+
+      const { arrayBuffer, engine } = useFpt
+        ? await fetchFptRegionalAudio({
+            text: sub.text,
+            apiKey: config.fptApiKey!.trim(),
+            region: config.region,
+            gender: effectiveGender,
+            speed: beatRate,
+          })
+        : await fetchRawTtsAudio({
+            text: sub.text,
+            langCode: sub.lang,
+            gender: effectiveGender,
+            rate: sub.lang.startsWith('en') ? Math.max(0.9, beatRate * 0.96) : beatRate,
+            pitchHz: beatPitchHz,
+          });
+      usedEngine = engine;
+      const decoded = await decodeAudioSafe(arrayBuffer);
+      const mastered = await applyStudioMaster(
+        decoded,
+        engine.startsWith('fpt-ai') ? 'edge-neural' : engine,
+        config,
+        beatRate,
+        beatPitchHz
+      );
+      renderedSegments.push({
+        buffer: mastered,
+        pauseMs: isLastSub ? beat.pauseAfterMs : 45,
+      });
+    }
   }
 
   onProgress?.(92, 'Đang ghép nhịp ngắt nghỉ & cân bằng phòng thu...');

@@ -28,15 +28,18 @@ import {
   loadImageElement,
   uid,
 } from '../lib/pdfEngine';
+import type { QuotaFeatureKey } from '../lib/authStore';
 
 interface VisualTranslatorProps {
   doc: BookDocument | null;
   onOpenTranslatedBook: (translatedDoc: BookDocument) => void;
+  onCheckQuota?: (feature: QuotaFeatureKey) => boolean;
 }
 
 export const VisualTranslator: React.FC<VisualTranslatorProps> = ({
   doc,
   onOpenTranslatedBook,
+  onCheckQuota,
 }) => {
   const imageInputRef = useRef<HTMLInputElement>(null);
 
@@ -111,6 +114,7 @@ export const VisualTranslator: React.FC<VisualTranslatorProps> = ({
   };
 
   const handleTranslateCurrent = async () => {
+    if (onCheckQuota && !onCheckQuota('translate')) return;
     if (!activeOriginalUrl) {
       setError('Vui lòng tải lên một hình ảnh hoặc mở tài liệu PDF trước khi dịch.');
       return;
@@ -183,6 +187,7 @@ export const VisualTranslator: React.FC<VisualTranslatorProps> = ({
   // Batch-translate ALL pages of the active PDF into a brand-new translated Flipbook!
   const handleTranslateWholeBook = async () => {
     if (!doc || doc.pages.length === 0) return;
+    if (onCheckQuota && !onCheckQuota('translate')) return;
     setError(null);
     setProgress({
       percent: 3,

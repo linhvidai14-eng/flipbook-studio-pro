@@ -21,10 +21,12 @@ import {
   downloadBlob,
   formatBytes,
 } from '../lib/pdfEngine';
+import type { QuotaFeatureKey } from '../lib/authStore';
 
 interface PdfCompressorProps {
   doc: BookDocument | null;
   onOpenCompressedInFlipbook: (bytes: Uint8Array, name: string) => void;
+  onCheckQuota?: (feature: QuotaFeatureKey) => boolean;
 }
 
 const PRESETS: Array<{
@@ -64,6 +66,7 @@ const PRESETS: Array<{
 export const PdfCompressor: React.FC<PdfCompressorProps> = ({
   doc,
   onOpenCompressedInFlipbook,
+  onCheckQuota,
 }) => {
   const inputRef = useRef<HTMLInputElement>(null);
   const [customFile, setCustomFile] = useState<{
@@ -106,6 +109,7 @@ export const PdfCompressor: React.FC<PdfCompressorProps> = ({
   };
 
   const handleCompress = async () => {
+    if (onCheckQuota && !onCheckQuota('pdf_compress')) return;
     setError(null);
     setResult(null);
     try {

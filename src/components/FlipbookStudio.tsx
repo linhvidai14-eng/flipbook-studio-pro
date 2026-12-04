@@ -48,6 +48,7 @@ import {
   exportStandaloneFlipbookHtml,
 } from '../lib/flipbookExporter';
 import { formatBytes } from '../lib/pdfEngine';
+import type { QuotaFeatureKey } from '../lib/authStore';
 
 interface FlipbookStudioProps {
   doc: BookDocument | null;
@@ -59,6 +60,7 @@ interface FlipbookStudioProps {
   jumpToPageRequest?: { index: number; nonce: number } | null;
   recentHistory?: HistoryEntryMeta[];
   onQuickOpenHistory?: (id: string) => void;
+  onCheckQuota?: (feature: QuotaFeatureKey) => boolean;
 }
 
 const DESK_CLASSES: Record<DeskTheme, string> = {
@@ -110,6 +112,7 @@ export const FlipbookStudio: React.FC<FlipbookStudioProps> = ({
   jumpToPageRequest,
   recentHistory = [],
   onQuickOpenHistory,
+  onCheckQuota,
 }) => {
   const stageContainerRef = useRef<HTMLDivElement>(null);
   const bookHostRef = useRef<HTMLDivElement>(null);
@@ -494,6 +497,7 @@ export const FlipbookStudio: React.FC<FlipbookStudioProps> = ({
 
   const handleExportHtml = async () => {
     if (!doc) return;
+    if (onCheckQuota && !onCheckQuota('flipbook_export')) return;
     setExportDoneMessage(null);
     setExportProgress({ percent: 5, label: 'Đang chuẩn bị xuất sách lật trang...' });
     try {
@@ -523,6 +527,7 @@ export const FlipbookStudio: React.FC<FlipbookStudioProps> = ({
 
   const handleExportZip = async () => {
     if (!doc) return;
+    if (onCheckQuota && !onCheckQuota('flipbook_export')) return;
     setExportDoneMessage(null);
     setExportProgress({ percent: 5, label: 'Đang chuẩn bị gói Web ZIP...' });
     try {
