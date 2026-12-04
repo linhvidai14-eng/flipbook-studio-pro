@@ -407,7 +407,7 @@ export function playExpressiveOnlineBeats(params: {
         }
         const part = parts[idx++];
         const audio = new Audio();
-        audio.referrerPolicy = 'no-referrer';
+        audio.setAttribute('referrerpolicy', 'no-referrer');
         audio.src = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(
           langObj.googleCode
         )}&q=${encodeURIComponent(part)}`;
