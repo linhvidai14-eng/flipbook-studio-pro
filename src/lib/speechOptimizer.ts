@@ -40,11 +40,117 @@ export const EXPRESSION_PRESETS: Array<{
   },
 ];
 
+const VI_VOWELS =
+  'aàáảãạăằắẳẵặâầấẩẫậeèéẻẽẹêềếểễệiìíỉĩịoòóỏõọôồốổỗộơờớởỡợuùúủũụưừứửữựyỳýỷỹỵ';
+const VI_ONSETS = [
+  'ngh', 'ng', 'nh', 'ch', 'tr', 'th', 'ph', 'kh', 'gh', 'gi', 'qu',
+  'b', 'c', 'd', 'đ', 'g', 'h', 'k', 'l', 'm', 'n', 'p', 'q', 'r', 's', 't', 'v', 'x', '',
+];
+const VI_CODAS = ['ng', 'nh', 'ch', 'c', 'm', 'n', 'p', 't', ''];
+const VI_DIPH_NO_CODA = new Set([
+  'ai', 'ao', 'au', 'ay', 'âu', 'ây', 'eo', 'êu', 'iu', 'oi', 'ôi', 'ơi',
+  'ui', 'ưi', 'ưu', 'iêu', 'yêu', 'oai', 'oao', 'oay', 'oeo', 'uai', 'uây',
+  'uôi', 'ươi', 'ươu', 'uya', 'uyu',
+]);
+const VI_REQUIRE_CODA = new Set(['ươ', 'iê', 'uô', 'yê', 'ă', 'â']);
+
+function stripViTone(s: string): string {
+  return s
+    .normalize('NFD')
+    .replace(/[\u0300\u0301\u0303\u0309\u0323]/g, '')
+    .normalize('NFC')
+    .toLowerCase();
+}
+
+function isValidViSyllable(raw: string): boolean {
+  const s = raw.toLowerCase();
+  if (!s) return false;
+  for (const onset of VI_ONSETS) {
+    if (!s.startsWith(onset)) continue;
+    const rest = s.slice(onset.length);
+    for (const coda of VI_CODAS) {
+      if (coda && !rest.endsWith(coda)) continue;
+      const nuc = coda ? rest.slice(0, rest.length - coda.length) : rest;
+      if (!nuc || nuc.length > 3) continue;
+      let allV = true;
+      for (const ch of nuc) {
+        if (!VI_VOWELS.includes(ch)) {
+          allV = false;
+          break;
+        }
+      }
+      if (!allV) continue;
+      const baseNuc = stripViTone(nuc);
+      if (!coda && VI_REQUIRE_CODA.has(baseNuc)) continue;
+      if (coda && VI_DIPH_NO_CODA.has(baseNuc)) continue;
+      if ((onset === 'g' || onset === 'ng') && /^[ieêy]/.test(baseNuc)) continue;
+      if (onset === 'c' && /^[ieêy]/.test(baseNuc)) continue;
+      if (onset === 'k' && !/^[ieêy]/.test(baseNuc)) continue;
+      if ((onset === 'gh' || onset === 'ngh') && !/^[ieê]/.test(baseNuc)) continue;
+      if (onset === 'g' && baseNuc.startsWith('uy')) continue;
+      const tones = (
+        nuc.normalize('NFD').match(/[\u0300\u0301\u0303\u0309\u0323]/g) || []
+      ).length;
+      if (tones > 1) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Segment merged Vietnamese letter runs like "01THƯƠNGHIỆULỜINGỎBANGUYÊNTẮCCHUNG"
+// cleanly back into "01 THƯƠNG HIỆU LỜI NGỎ BA NGUYÊN TẮC CHUNG"
+function splitMergedVietnameseToken(token: string): string {
+  // Only segment tokens that look Vietnamese (contain Vietnamese diacritics or are very long glued uppercase runs)
+  const hasViDiacritic =
+    /[ăâđêôơưàáạảãầấậẩẫằắặẳẵèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹ]/i.test(
+      token
+    );
+  const isGluedUpper = token.length >= 10 && token === token.toUpperCase();
+  if (!hasViDiacritic && !isGluedUpper) return token;
+
+  const parts = token.match(/\d+|[^\d]+/g) || [token];
+  return parts
+    .map((part) => {
+      if (/^\d+$/.test(part) || part.length < 6) return part;
+      const n = part.length;
+      const dp: Array<string[] | null> = Array(n + 1).fill(null);
+      dp[0] = [];
+      for (let i = 0; i < n; i++) {
+        if (!dp[i]) continue;
+        for (let len = 1; len <= Math.min(7, n - i); len++) {
+          const sub = part.slice(i, i + len);
+          if (isValidViSyllable(sub)) {
+            const cand = [...dp[i]!, sub];
+            if (!dp[i + len] || cand.length < dp[i + len]!.length) {
+              dp[i + len] = cand;
+            }
+          }
+        }
+      }
+      return dp[n] ? dp[n]!.join(' ') : part;
+    })
+    .join(' ');
+}
+
+// Repair PDF tracked-out headings ("0 1 T H Ư Ơ N G H I Ệ U") and glued words ("01THƯƠNGHIỆU")
+export function fixSpacedAndMergedVietnamese(raw: string): string {
+  // Step 1: Collapse runs of >= 3 single letters/digits separated by single spaces
+  const collapsed = raw.replace(
+    /(^|\s)([\p{L}\p{N}](?: [\p{L}\p{N}]){2,})(?=\s|[.,!?;:]|$)/gu,
+    (_, lead: string, run: string) => lead + run.replace(/ /g, '')
+  );
+  // Step 2: Re-segment glued Vietnamese syllable runs into real words
+  return collapsed.replace(/[\p{L}\p{N}]{6,}/gu, (tok) =>
+    splitMergedVietnameseToken(tok)
+  );
+}
+
 // Normalize dry PDF symbols/abbreviations into natural spoken Vietnamese
 function normalizeSpokenVietnamese(raw: string): string {
-  return raw
+  return fixSpacedAndMergedVietnamese(raw)
     .replace(/\r\n/g, '\n')
-    .replace(/[•▪▪●■◆►]/g, '')
+    .replace(/[•▪●■◆►]/g, '')
     .replace(/^\s*[-*]\s+/gm, '')
     .replace(/(\d+)\s*%/g, '$1 phần trăm')
     .replace(/(\d+)\s*[-–—]\s*(\d+)/g, 'từ $1 đến $2')

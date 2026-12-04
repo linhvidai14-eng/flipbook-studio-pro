@@ -354,7 +354,7 @@ export function App() {
 
   return (
     <div
-      className="relative flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100"
+      className="relative flex h-[100dvh] w-screen flex-col-reverse overflow-hidden bg-slate-950 text-slate-100 sm:flex-row"
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragging(true);
@@ -370,10 +370,10 @@ export function App() {
         }
       }}
     >
-      {/* Left Navigation Sidebar */}
-      <aside className="flex w-20 shrink-0 flex-col border-r border-slate-800/90 bg-slate-900/95 lg:w-64">
+      {/* Left Navigation Sidebar (Desktop/Tablet) -> Bottom Touch Bar (Mobile Portrait/Landscape) */}
+      <aside className="flex w-full shrink-0 flex-row items-center border-t border-slate-800/90 bg-slate-900/95 sm:w-20 sm:flex-col sm:items-stretch sm:border-r sm:border-t-0 lg:w-64">
         {/* Brand */}
-        <div className="flex items-center gap-3 border-b border-slate-800/80 px-3.5 py-4 lg:px-5">
+        <div className="hidden items-center gap-3 border-b border-slate-800/80 px-3.5 py-4 sm:flex lg:px-5">
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-amber-400 via-amber-500 to-orange-600 font-serif-display text-lg font-bold text-slate-950 shadow-lg shadow-amber-500/20">
             F
           </div>
@@ -388,10 +388,10 @@ export function App() {
         </div>
 
         {/* Quick Upload Button */}
-        <div className="p-3 lg:px-4">
+        <div className="p-1.5 sm:p-3 lg:px-4">
           <button
             onClick={() => globalUploadRef.current?.click()}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 px-3 py-2.5 text-xs font-bold text-slate-950 shadow-lg shadow-amber-500/15 transition hover:brightness-110"
+            className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 px-2.5 py-2 text-xs font-bold text-slate-950 shadow-lg shadow-amber-500/15 transition hover:brightness-110 sm:px-3 sm:py-2.5"
             title="Tải PDF, PowerPoint (.pptx), Ảnh, Word hoặc Markdown"
           >
             <Upload className="h-4 w-4 shrink-0" />
@@ -411,7 +411,7 @@ export function App() {
         </div>
 
         {/* Navigation Links */}
-        <nav className="flex-1 space-y-1 overflow-y-auto px-2 py-1 lg:px-3">
+        <nav className="flex flex-1 flex-row items-center gap-1 overflow-x-auto px-1.5 py-1 sm:flex-col sm:items-stretch sm:space-y-1 sm:overflow-y-auto sm:overflow-x-hidden sm:px-2 lg:px-3">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -419,7 +419,7 @@ export function App() {
               <button
                 key={item.id}
                 onClick={() => setActiveTab(item.id)}
-                className={`group flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition ${
+                className={`group flex shrink-0 flex-col items-center gap-0.5 rounded-xl px-2.5 py-1.5 text-center transition sm:w-full sm:flex-row sm:gap-3 sm:px-3 sm:py-2.5 sm:text-left ${
                   active
                     ? 'border border-slate-700/80 bg-slate-800/90 text-white shadow-sm'
                     : 'border border-transparent text-slate-400 hover:bg-slate-800/40 hover:text-slate-200'
@@ -431,6 +431,9 @@ export function App() {
                     active ? item.accent : 'text-slate-500 group-hover:text-slate-300'
                   }`}
                 />
+                <span className="text-[9px] font-medium sm:hidden">
+                  {item.label.split(' ').slice(0, 2).join(' ')}
+                </span>
                 <div className="hidden min-w-0 flex-1 lg:block">
                   <div className="flex items-center justify-between gap-2">
                     <p className="truncate text-xs font-semibold">{item.label}</p>
@@ -476,7 +479,7 @@ export function App() {
         </nav>
 
         {/* Active Document Card + GitHub Stack Info */}
-        <div className="space-y-2.5 border-t border-slate-800/80 p-3">
+        <div className="hidden space-y-2.5 border-t border-slate-800/80 p-3 sm:block">
           {doc ? (
             <div className="hidden rounded-xl border border-slate-800 bg-slate-950/70 p-2.5 lg:block">
               <div className="flex items-center gap-2 text-[11px] font-semibold text-emerald-400">

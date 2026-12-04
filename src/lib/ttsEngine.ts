@@ -101,6 +101,7 @@ export interface VoiceConfig {
   cloneBackend?: CloneBackendMode;
   cloneServerUrl?: string;
   elevenLabsApiKey?: string;
+  geminiApiKey?: string;
 }
 
 export interface PodcastTurn {
@@ -186,6 +187,13 @@ export const VIETNAM_REGIONS: Array<{
   },
 ];
 
+export class StaticHostTtsError extends Error {
+  constructor() {
+    super('STATIC_HOST_NO_BACKEND');
+    this.name = 'StaticHostTtsError';
+  }
+}
+
 // Call our Vite /api/tts endpoint (Microsoft Edge Neural TTS first -> Google Neural fallback)
 export async function fetchRawTtsAudio(params: {
   text: string;
@@ -213,15 +221,263 @@ export async function fetchRawTtsAudio(params: {
 
   if (!res.ok) {
     if (res.status === 404 || res.status === 405) {
-      throw new Error(
-        'Bản Web tĩnh (GitHub Pages) chưa có máy chủ tạo file audio /api/tts. Hãy dùng nút "Đọc nhanh trình duyệt" hoặc tải mã nguồn chạy cục bộ (npm run dev) để dùng đầy đủ Neural TTS & tải file WAV!'
-      );
+      throw new StaticHostTtsError();
     }
     throw new Error(`Lỗi máy chủ giọng đọc (${res.status})`);
+  }
+  const ct = res.headers.get('Content-Type') || '';
+  if (!ct.includes('audio')) {
+    throw new StaticHostTtsError();
   }
   const engine = res.headers.get('X-TTS-Engine') || 'edge-neural';
   const arrayBuffer = await res.arrayBuffer();
   return { arrayBuffer, engine };
+}
+
+// Convert raw PCM 16-bit mono 24kHz base64 (from Gemini 2.5 Native TTS) into a downloadable WAV Blob
+function pcm24kBase64ToWavBlob(base64Pcm: string): { blob: Blob; durationSec: number } {
+  const binary = atob(base64Pcm);
+  const pcmLen = binary.length;
+  const wav = new ArrayBuffer(44 + pcmLen);
+  const view = new DataView(wav);
+  const sampleRate = 24000;
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + pcmLen, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, pcmLen, true);
+  const outBytes = new Uint8Array(wav, 44);
+  for (let i = 0; i < pcmLen; i++) outBytes[i] = binary.charCodeAt(i);
+  return {
+    blob: new Blob([wav], { type: 'audio/wav' }),
+    durationSec: pcmLen / (sampleRate * 2),
+  };
+}
+
+// Direct Browser-CORS Gemini 2.5 Native Expressive TTS (works right on GitHub Pages with user's Gemini API Key!)
+export async function synthesizeGeminiNativeTts(
+  text: string,
+  config: VoiceConfig
+): Promise<{ audioBlob: Blob; audioUrl: string; engine: string; durationSec: number }> {
+  const apiKey = config.geminiApiKey?.trim();
+  if (!apiKey) throw new Error('Thiếu Gemini API Key');
+  const voiceName = config.gender === 'male' ? 'Puck' : 'Kore';
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${encodeURIComponent(
+    apiKey
+  )}`;
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: `Đọc diễn cảm, tự nhiên, ngắt nghỉ giàu cảm xúc đoạn văn bản sau (tuân thủ các thẻ biểu cảm như [hào hứng], [cười nhẹ], [nhấn mạnh], [trầm lắng], [nghỉ] nhưng KHÔNG đọc thành tiếng tên thẻ):\n\n${text.slice(0, 3500)}`,
+            },
+          ],
+        },
+      ],
+      generationConfig: {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName },
+          },
+        },
+      },
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Gemini TTS (${res.status})`);
+  }
+  const json = (await res.json()) as {
+    candidates?: Array<{
+      content?: { parts?: Array<{ inlineData?: { data?: string; mimeType?: string } }> };
+    }>;
+  };
+  const b64 = json.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+  if (!b64) throw new Error('Gemini TTS không trả về dữ liệu audio');
+
+  const { blob, durationSec } = pcm24kBase64ToWavBlob(b64);
+  return {
+    audioBlob: blob,
+    audioUrl: URL.createObjectURL(blob),
+    engine: 'gemini-native-tts',
+    durationSec,
+  };
+}
+
+// Expressive Online Live Player for Static Web (GitHub Pages):
+// Works 100% FREE with ZERO CORS errors!
+// Picks Microsoft Natural / Google system voice if available, otherwise plays chunked Google Translate <audio> directly!
+export interface OnlineLiveController {
+  stop: () => void;
+}
+
+export function playExpressiveOnlineBeats(params: {
+  beats: Array<{
+    text: string;
+    gender: VoiceGender;
+    rateMultiplier: number;
+    pitchDeltaHz: number;
+    pauseAfterMs: number;
+    speakerName?: string;
+  }>;
+  config: VoiceConfig;
+  onBeatChange?: (index: number, total: number, label: string) => void;
+  onDone?: () => void;
+}): OnlineLiveController {
+  const { beats, config, onBeatChange, onDone } = params;
+  const langObj =
+    TTS_LANGUAGES.find((l) => l.code === config.langCode) || TTS_LANGUAGES[0];
+
+  let cancelled = false;
+  let activeAudio: HTMLAudioElement | null = null;
+  let activeTimer: number | null = null;
+
+  const stop = () => {
+    cancelled = true;
+    if (activeTimer) window.clearTimeout(activeTimer);
+    if (activeAudio) {
+      activeAudio.pause();
+      activeAudio.src = '';
+      activeAudio = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+  };
+
+  const pickBestBrowserVoice = (gender: VoiceGender): SpeechSynthesisVoice | null => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+    const voices = window.speechSynthesis.getVoices();
+    const targetPrefix = config.langCode.toLowerCase().split('-')[0];
+    const matching = voices.filter((v) =>
+      v.lang.toLowerCase().startsWith(targetPrefix)
+    );
+    if (matching.length === 0) return null;
+
+    // Prefer Microsoft Online Natural voices (Edge on Windows ships HoaiMy & NamMinh Natural natively!)
+    const genderHint = gender === 'male' ? /(namminh|male|andrew|ryan|an|nam)/i : /(hoaimy|female|emma|sonia|linh|nu|my)/i;
+    const naturalGender = matching.find(
+      (v) => /natural|online|google/i.test(v.name) && genderHint.test(v.name)
+    );
+    if (naturalGender) return naturalGender;
+    const anyNatural = matching.find((v) => /natural|online|google/i.test(v.name));
+    if (anyNatural) return anyNatural;
+    return matching[0];
+  };
+
+  const splitShort = (txt: string, max = 165): string[] => {
+    const out: string[] = [];
+    let rem = txt.trim();
+    while (rem.length > max) {
+      let cut = rem.lastIndexOf(' ', max);
+      if (cut < 30) cut = max;
+      out.push(rem.slice(0, cut).trim());
+      rem = rem.slice(cut).trim();
+    }
+    if (rem) out.push(rem);
+    return out;
+  };
+
+  const playViaGoogleAudioElement = (text: string, rate: number): Promise<void> =>
+    new Promise((resolve) => {
+      const parts = splitShort(text, 165);
+      let idx = 0;
+      const next = () => {
+        if (cancelled || idx >= parts.length) {
+          resolve();
+          return;
+        }
+        const part = parts[idx++];
+        const audio = new Audio();
+        audio.referrerPolicy = 'no-referrer';
+        audio.src = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(
+          langObj.googleCode
+        )}&q=${encodeURIComponent(part)}`;
+        audio.playbackRate = Math.max(0.85, Math.min(1.5, rate * 1.08));
+        activeAudio = audio;
+        audio.onended = () => next();
+        audio.onerror = () => next();
+        audio.play().catch(() => next());
+      };
+      next();
+    });
+
+  const playViaSpeechSynthesis = (
+    text: string,
+    voice: SpeechSynthesisVoice,
+    rate: number,
+    pitch: number
+  ): Promise<void> =>
+    new Promise((resolve) => {
+      if (cancelled) {
+        resolve();
+        return;
+      }
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.voice = voice;
+      utter.lang = voice.lang;
+      utter.rate = Math.max(0.75, Math.min(1.5, rate));
+      utter.pitch = Math.max(0.6, Math.min(1.45, pitch));
+      utter.onend = () => resolve();
+      utter.onerror = () => resolve();
+      window.speechSynthesis.speak(utter);
+    });
+
+  (async () => {
+    for (let i = 0; i < beats.length; i++) {
+      if (cancelled) break;
+      const b = beats[i];
+      onBeatChange?.(
+        i + 1,
+        beats.length,
+        b.speakerName ? `${b.speakerName}: ${b.text.slice(0, 60)}` : b.text.slice(0, 75)
+      );
+
+      const beatRate = Math.max(0.85, Math.min(1.45, config.speed * b.rateMultiplier));
+      const voice = pickBestBrowserVoice(b.gender);
+      const basePitch = 1 + config.pitchShift * 0.05 + b.pitchDeltaHz * 0.008;
+
+      if (voice) {
+        await playViaSpeechSynthesis(
+          b.text,
+          voice,
+          beatRate,
+          b.gender === 'male' && !/nam|male|andrew/i.test(voice.name)
+            ? basePitch - 0.18
+            : basePitch
+        );
+      } else {
+        await playViaGoogleAudioElement(b.text, beatRate);
+      }
+
+      if (!cancelled && b.pauseAfterMs > 0) {
+        await new Promise<void>((r) => {
+          activeTimer = window.setTimeout(r, b.pauseAfterMs);
+        });
+      }
+    }
+    if (!cancelled) onDone?.();
+  })();
+
+  return { stop };
 }
 
 // Encode AudioBuffer cleanly into a universally playable 16-bit PCM WAV Blob

@@ -24,16 +24,21 @@ import { analyzeAndSummarize } from '../lib/summarizerEngine';
 import {
   EXPRESSION_PRESETS,
   optimizeTextForExpressiveSpeech,
+  parseExpressiveBeats,
   type ExpressionPreset,
 } from '../lib/speechOptimizer';
 import {
   READING_STYLES,
+  StaticHostTtsError,
   TTS_LANGUAGES,
   VIETNAM_REGIONS,
   generatePodcastScript,
+  playExpressiveOnlineBeats,
+  synthesizeGeminiNativeTts,
   synthesizePodcastAudio,
   synthesizeVoiceAudio,
   type CloneBackendMode,
+  type OnlineLiveController,
   type PodcastTurn,
   type ReadingStyle,
   type VietnamRegion,
@@ -124,6 +129,12 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
   } | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [browserSpeaking, setBrowserSpeaking] = useState(false);
+  const onlineControllerRef = useRef<OnlineLiveController | null>(null);
+  const [livePlayState, setLivePlayState] = useState<{
+    index: number;
+    total: number;
+    label: string;
+  } | null>(null);
   const [progress, setProgress] = useState<{ percent: number; label: string } | null>(
     null
   );
@@ -292,6 +303,12 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
     }
   };
 
+  const stopOnlineLivePlayer = () => {
+    onlineControllerRef.current?.stop();
+    onlineControllerRef.current = null;
+    setLivePlayState(null);
+  };
+
   const handleGenerateSpeech = async () => {
     const textToRead = activeText.trim();
     if (!textToRead) {
@@ -301,14 +318,14 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
     if (voiceConfig.elevenLabsApiKey?.trim()) {
       localStorage.setItem('fb_eleven_key', voiceConfig.elevenLabsApiKey.trim());
     }
-
+    stopOnlineLivePlayer();
     setError(null);
     setProgress({ percent: 8, label: 'Đang khởi tạo giọng đọc Neural cảm xúc...' });
     try {
       if (audioResult?.url) URL.revokeObjectURL(audioResult.url);
       const res = await synthesizeVoiceAudio(
         textToRead.slice(0, 5000),
-        voiceConfig,
+        { ...voiceConfig, geminiApiKey: geminiKey },
         (percent, label) => setProgress({ percent, label })
       );
       setAudioResult({
@@ -326,6 +343,49 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
         audioRef.current?.play().catch(() => {});
       }, 140);
     } catch (err) {
+      // Seamless Online Web Mode (GitHub Pages): Try Gemini Native TTS if API key exists, otherwise start Expressive Live Beat Player!
+      if (err instanceof StaticHostTtsError) {
+        if (geminiKey.trim()) {
+          try {
+            setProgress({
+              percent: 45,
+              label: 'Đang tạo giọng đọc cảm xúc bằng Gemini 2.5 Native TTS...',
+            });
+            const gemRes = await synthesizeGeminiNativeTts(textToRead, {
+              ...voiceConfig,
+              geminiApiKey: geminiKey,
+            });
+            setAudioResult({
+              url: gemRes.audioUrl,
+              blob: gemRes.audioBlob,
+              durationSec: gemRes.durationSec,
+              engine: gemRes.engine,
+              label: `Gemini-TTS-${doc?.title || 'FlipBook'}`,
+            });
+            setTimeout(() => audioRef.current?.play().catch(() => {}), 140);
+            return;
+          } catch {
+            // Fall through cleanly to free Live Beat Player
+          }
+        }
+        const beats = parseExpressiveBeats(textToRead.slice(0, 5000)).map((b) => ({
+          text: b.text,
+          gender: voiceConfig.personalVoice
+            ? voiceConfig.personalVoice.detectedGender
+            : voiceConfig.gender,
+          rateMultiplier: b.rateMultiplier,
+          pitchDeltaHz: b.pitchDeltaHz,
+          pauseAfterMs: b.pauseAfterMs,
+        }));
+        onlineControllerRef.current = playExpressiveOnlineBeats({
+          beats,
+          config: voiceConfig,
+          onBeatChange: (index, total, label) =>
+            setLivePlayState({ index, total, label }),
+          onDone: () => setLivePlayState(null),
+        });
+        return;
+      }
       setError(
         err instanceof Error ? err.message : 'Không thể tạo giọng đọc lúc này.'
       );
@@ -383,6 +443,7 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
       setPodcastTurns(turnsToUse);
     }
 
+    stopOnlineLivePlayer();
     setError(null);
     try {
       if (audioResult?.url) URL.revokeObjectURL(audioResult.url);
@@ -402,6 +463,27 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
         audioRef.current?.play().catch(() => {});
       }, 140);
     } catch (err) {
+      if (err instanceof StaticHostTtsError) {
+        const podcastBeats = turnsToUse.map((t) => {
+          const parsed = parseExpressiveBeats(t.text);
+          return {
+            text: parsed.map((b) => b.text).join(' '),
+            gender: t.gender,
+            rateMultiplier: parsed[0]?.rateMultiplier ?? 1.04,
+            pitchDeltaHz: parsed[0]?.pitchDeltaHz ?? 0,
+            pauseAfterMs: 320,
+            speakerName: t.speakerName,
+          };
+        });
+        onlineControllerRef.current = playExpressiveOnlineBeats({
+          beats: podcastBeats,
+          config: voiceConfig,
+          onBeatChange: (index, total, label) =>
+            setLivePlayState({ index, total, label }),
+          onDone: () => setLivePlayState(null),
+        });
+        return;
+      }
       setError(
         err instanceof Error ? err.message : 'Lỗi khi thu âm Podcast.'
       );
@@ -1040,6 +1122,30 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
                     style={{ width: `${progress.percent}%` }}
                   />
                 </div>
+              </div>
+            )}
+
+            {/* Live Expressive Online Playback Banner (GitHub Pages Zero-Error Mode) */}
+            {livePlayState && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-500/40 bg-emerald-500/10 p-4 text-xs">
+                <div className="min-w-0 flex-1">
+                  <p className="flex items-center gap-2 font-bold text-emerald-300">
+                    <Volume2 className="h-4 w-4 animate-pulse shrink-0" />
+                    Đang phát trực tuyến cảm xúc — Đoạn {livePlayState.index} /{' '}
+                    {livePlayState.total}
+                  </p>
+                  <p className="mt-1 truncate text-slate-300">{livePlayState.label}</p>
+                  <p className="mt-1 text-[10px] text-slate-400">
+                    Mẹo: Trên web online, bạn có thể nhập Gemini API Key để xuất file .WAV hoặc
+                    chạy bản local (npm run dev) để tải MP3/WAV bằng Edge Neural TTS.
+                  </p>
+                </div>
+                <button
+                  onClick={stopOnlineLivePlayer}
+                  className="rounded-xl bg-rose-500 px-3.5 py-2 font-bold text-white hover:bg-rose-400"
+                >
+                  Dừng phát
+                </button>
               </div>
             )}
 

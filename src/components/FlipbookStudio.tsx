@@ -132,19 +132,28 @@ export const FlipbookStudio: React.FC<FlipbookStudioProps> = ({
   const [exportAuthor, setExportAuthor] = useState('');
   const [exportQuality, setExportQuality] = useState(0.82);
   const [exportMaxWidth, setExportMaxWidth] = useState(1400);
+  const [exportPageIds, setExportPageIds] = useState<string[]>([]);
   const [exportProgress, setExportProgress] = useState<{
     percent: number;
     label: string;
   } | null>(null);
   const [exportDoneMessage, setExportDoneMessage] = useState<string | null>(null);
 
+  // Smooth interactive 3D CoverFlow drag-to-slide state
+  const [cfDragRatio, setCfDragRatio] = useState(0);
+  const [cfIsDragging, setCfIsDragging] = useState(false);
+  const cfDragRef = useRef<{ startX: number; deltaX: number; startTime: number } | null>(
+    null
+  );
+
   useEffect(() => {
     if (doc) {
       setCurrentPage(0);
       setExportTitle(doc.title);
       setExportAuthor(doc.author || 'FlipBook Studio Pro');
+      setExportPageIds(doc.pages.map((p) => p.id));
     }
-  }, [doc?.id]);
+  }, [doc?.id, doc?.pages]);
 
   // Track stage container resize cleanly so Fit-to-Screen always matches viewport
   useEffect(() => {
@@ -177,9 +186,11 @@ export const FlipbookStudio: React.FC<FlipbookStudioProps> = ({
     return () => window.clearTimeout(timer);
   }, [jumpToPageRequest?.nonce]);
 
-  // Effective spread & cover flags derived from style + user toggle
+  // Effective spread & cover flags derived from style + mobile portrait auto-adaptation
+  const isMobilePortraitStage = stageSize.w < 680 && stageSize.h > stageSize.w;
   const isDoubleSpread =
-    settings.style === 'book-hard' || settings.style === 'magazine-soft';
+    !isMobilePortraitStage &&
+    (settings.style === 'book-hard' || settings.style === 'magazine-soft');
   const effectiveShowCover =
     settings.style === 'book-hard' ? settings.showCover : false;
 
@@ -187,8 +198,10 @@ export const FlipbookStudio: React.FC<FlipbookStudioProps> = ({
   const bookGeometry = useMemo(() => {
     const firstPage = doc?.pages[0];
     const ratio = firstPage ? firstPage.width / firstPage.height : 0.707;
-    const availW = Math.max(320, stageSize.w - 116);
-    const availH = Math.max(280, stageSize.h - 68);
+    const padX = stageSize.w < 680 ? 28 : 116;
+    const padY = stageSize.h < 480 ? 18 : 68;
+    const availW = Math.max(180, stageSize.w - padX);
+    const availH = Math.max(160, stageSize.h - padY);
     const spreadMultiplier = isDoubleSpread ? 2 : 1;
 
     let pageH: number;
@@ -204,18 +217,17 @@ export const FlipbookStudio: React.FC<FlipbookStudioProps> = ({
       pageW = Math.min(900, Math.round((firstPage?.width || 840) * 0.75));
       pageH = Math.round(pageW / ratio);
     } else {
-      // 'fit-screen' (default): fill viewport cleanly without clipping either edge
       pageH = Math.floor(availH);
       pageW = Math.round(pageH * ratio);
       if (pageW * spreadMultiplier > availW) {
-        pageW = Math.max(200, Math.floor(availW / spreadMultiplier));
+        pageW = Math.max(120, Math.floor(availW / spreadMultiplier));
         pageH = Math.round(pageW / ratio);
       }
     }
 
     return {
-      pageW: Math.max(200, pageW),
-      pageH: Math.max(240, pageH),
+      pageW: Math.max(120, pageW),
+      pageH: Math.max(140, pageH),
       ratio,
     };
   }, [doc?.pages, stageSize, isDoubleSpread, settings.fitMode]);
@@ -493,11 +505,12 @@ export const FlipbookStudio: React.FC<FlipbookStudioProps> = ({
           author: exportAuthor || doc.author,
           quality: exportQuality,
           maxWidth: exportMaxWidth,
+          pageIds: exportPageIds.length > 0 ? exportPageIds : undefined,
         },
         (percent, label) => setExportProgress({ percent, label })
       );
       setExportDoneMessage(
-        `Đã xuất thành công ${res.filename} (${formatBytes(res.sizeBytes)}) với đầy đủ chế độ mở 2 trang chuẩn, Fit vừa màn hình và chọn kiểu sách lật!`
+        `Đã xuất thành công ${res.filename} (${formatBytes(res.sizeBytes)}) với chế độ 2 trang chuẩn, Fit màn hình, 3D CoverFlow kéo mượt, tối ưu điện thoại & hỗ trợ sắp xếp/xóa trang trực tiếp!`
       );
     } catch (err) {
       setExportDoneMessage(
@@ -521,11 +534,12 @@ export const FlipbookStudio: React.FC<FlipbookStudioProps> = ({
           author: exportAuthor || doc.author,
           quality: exportQuality,
           maxWidth: exportMaxWidth,
+          pageIds: exportPageIds.length > 0 ? exportPageIds : undefined,
         },
         (percent, label) => setExportProgress({ percent, label })
       );
       setExportDoneMessage(
-        'Đã xuất thành công gói Web Flipbook (.zip) hỗ trợ 2 trang & Fit màn hình chuẩn!'
+        'Đã xuất thành công gói Web Flipbook (.zip) hỗ trợ 2 trang, Fit màn hình & điện thoại dọc/ngang!'
       );
     } catch (err) {
       setExportDoneMessage(
@@ -963,10 +977,52 @@ export const FlipbookStudio: React.FC<FlipbookStudioProps> = ({
           </>
         )}
 
-        {/* Mode 1B: 3D CoverFlow Presentation Slider */}
+        {/* Mode 1B: Smooth Interactive 3D CoverFlow with Real Drag-to-Slide & Flick Physics */}
         {readMode === 'flipbook' && settings.style === 'cards-3d' && (
-          <div className="relative flex h-full w-full items-center justify-center overflow-hidden px-14">
+          <div
+            onPointerDown={(e) => {
+              cfDragRef.current = {
+                startX: e.clientX,
+                deltaX: 0,
+                startTime: Date.now(),
+              };
+              setCfIsDragging(true);
+              setCfDragRatio(0);
+              e.currentTarget.setPointerCapture(e.pointerId);
+            }}
+            onPointerMove={(e) => {
+              if (!cfDragRef.current) return;
+              const dx = e.clientX - cfDragRef.current.startX;
+              cfDragRef.current.deltaX = dx;
+              const norm = dx / Math.max(160, stageSize.w * 0.34);
+              setCfDragRatio(Math.max(-1.4, Math.min(1.4, norm)));
+            }}
+            onPointerUp={() => {
+              const drag = cfDragRef.current;
+              cfDragRef.current = null;
+              setCfIsDragging(false);
+              setCfDragRatio(0);
+              if (!drag) return;
+              const dt = Math.max(1, Date.now() - drag.startTime);
+              const vel = drag.deltaX / dt;
+              const threshold = Math.max(48, stageSize.w * 0.1);
+              if (drag.deltaX < -threshold || vel < -0.45) {
+                goToPage(currentPage + 1);
+              } else if (drag.deltaX > threshold || vel > 0.45) {
+                goToPage(currentPage - 1);
+              }
+            }}
+            onPointerCancel={() => {
+              cfDragRef.current = null;
+              setCfIsDragging(false);
+              setCfDragRatio(0);
+            }}
+            className={`relative flex h-full w-full select-none items-center justify-center overflow-hidden px-12 ${
+              cfIsDragging ? 'cursor-grabbing' : 'cursor-grab'
+            }`}
+          >
             <button
+              onPointerDown={(e) => e.stopPropagation()}
               onClick={goPrev}
               className="absolute left-3 z-30 flex h-14 w-10 items-center justify-center rounded-xl border border-slate-600/30 bg-slate-900/65 text-white backdrop-blur-md transition hover:border-amber-400 hover:bg-amber-500 hover:text-slate-950"
             >
@@ -978,31 +1034,41 @@ export const FlipbookStudio: React.FC<FlipbookStudioProps> = ({
               style={{ perspective: '1500px', transform: `scale(${zoom})` }}
             >
               {doc.pages.map((p, idx) => {
-                const offset = idx - currentPage;
-                if (Math.abs(offset) > 2) return null;
-                const translateX = offset * 340;
-                const translateZ = -Math.abs(offset) * 180;
-                const rotateY = offset === 0 ? 0 : offset < 0 ? 34 : -34;
-                const opacity = offset === 0 ? 1 : Math.abs(offset) === 1 ? 0.65 : 0.28;
+                const rel = idx - currentPage + cfDragRatio;
+                const absRel = Math.abs(rel);
+                if (absRel > 2.6) return null;
+                const stepX = Math.min(340, Math.max(150, stageSize.w * 0.3));
+                const translateX = rel * stepX;
+                const translateZ = -absRel * 170;
+                const rotateY = Math.max(-42, Math.min(42, -rel * 34));
+                const sc = Math.max(0.76, 1 - absRel * 0.11);
+                const opacity = Math.max(0.18, 1 - absRel * 0.36);
+
                 return (
                   <div
                     key={p.id}
-                    onClick={() => offset !== 0 && goToPage(idx)}
-                    className={`absolute overflow-hidden rounded-xl bg-white shadow-2xl transition-all duration-500 ${
-                      offset !== 0 ? 'cursor-pointer hover:brightness-110' : ''
-                    }`}
+                    onClick={() => {
+                      if (Math.abs(cfDragRatio) < 0.04 && idx !== currentPage) {
+                        goToPage(idx);
+                      }
+                    }}
+                    className="absolute overflow-hidden rounded-xl bg-white shadow-2xl"
                     style={{
-                      maxHeight: '76vh',
-                      maxWidth: '68vw',
-                      zIndex: 20 - Math.abs(offset),
+                      maxHeight: '75vh',
+                      maxWidth: '72vw',
+                      zIndex: Math.round(30 - absRel * 10),
                       opacity,
-                      transform: `translateX(${translateX}px) translateZ(${translateZ}px) rotateY(${rotateY}deg)`,
+                      filter: absRel < 0.35 ? 'brightness(1)' : 'brightness(0.84)',
+                      transition: cfIsDragging
+                        ? 'none'
+                        : 'transform 0.48s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.38s ease, filter 0.38s ease',
+                      transform: `translateX(${translateX}px) translateZ(${translateZ}px) rotateY(${rotateY}deg) scale(${sc})`,
                     }}
                   >
                     <img
                       src={p.imageUrl}
                       alt={`Trang ${p.pageNumber}`}
-                      className="block max-h-[76vh] w-auto object-contain"
+                      className="block max-h-[75vh] w-auto object-contain"
                       draggable={false}
                     />
                   </div>
@@ -1011,11 +1077,16 @@ export const FlipbookStudio: React.FC<FlipbookStudioProps> = ({
             </div>
 
             <button
+              onPointerDown={(e) => e.stopPropagation()}
               onClick={goNext}
               className="absolute right-3 z-30 flex h-14 w-10 items-center justify-center rounded-xl border border-slate-600/30 bg-slate-900/65 text-white backdrop-blur-md transition hover:border-amber-400 hover:bg-amber-500 hover:text-slate-950"
             >
               <ChevronRight className="h-5 w-5" />
             </button>
+
+            <div className="pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 rounded-full bg-black/45 px-3 py-0.5 text-[11px] text-slate-300 backdrop-blur-sm">
+              Kéo trượt trái / phải bằng chuột hoặc chạm vuốt để lật 3D mượt mà
+            </div>
           </div>
         )}
 
@@ -1285,6 +1356,89 @@ export const FlipbookStudio: React.FC<FlipbookStudioProps> = ({
                       <p className="mt-0.5 text-[10px] text-slate-400">{st.desc}</p>
                     </button>
                   ))}
+                </div>
+              </div>
+
+              {/* Quick Reorder & Delete Pages right inside Export Modal! */}
+              <div>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="font-semibold text-slate-300">
+                    Sắp xếp hoặc xóa trang trước khi xuất ({exportPageIds.length} /{' '}
+                    {doc.pages.length} trang)
+                  </span>
+                  {exportPageIds.length !== doc.pages.length && (
+                    <button
+                      onClick={() => setExportPageIds(doc.pages.map((p) => p.id))}
+                      className="text-[11px] text-amber-400 hover:underline"
+                    >
+                      Khôi phục tất cả
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/70 p-2">
+                  {exportPageIds.map((pid, idx) => {
+                    const pg = doc.pages.find((p) => p.id === pid);
+                    if (!pg) return null;
+                    return (
+                      <div
+                        key={pid}
+                        className="flex w-16 shrink-0 flex-col overflow-hidden rounded-lg border border-slate-700 bg-slate-900"
+                      >
+                        <div className="relative h-16 bg-white">
+                          <img
+                            src={pg.imageUrl}
+                            alt={`T${idx + 1}`}
+                            className="h-full w-full object-contain"
+                          />
+                          <span className="absolute left-0.5 top-0.5 rounded bg-slate-950/80 px-1 text-[9px] font-bold text-white">
+                            {idx + 1}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between px-0.5 py-0.5 text-[10px]">
+                          <button
+                            disabled={idx === 0}
+                            onClick={() =>
+                              setExportPageIds((prev) => {
+                                const next = [...prev];
+                                [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                return next;
+                              })
+                            }
+                            className="rounded px-1 text-slate-300 hover:bg-slate-700 disabled:opacity-25"
+                            title="Chuyển trái"
+                          >
+                            ‹
+                          </button>
+                          <button
+                            disabled={idx === exportPageIds.length - 1}
+                            onClick={() =>
+                              setExportPageIds((prev) => {
+                                const next = [...prev];
+                                [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                                return next;
+                              })
+                            }
+                            className="rounded px-1 text-slate-300 hover:bg-slate-700 disabled:opacity-25"
+                            title="Chuyển phải"
+                          >
+                            ›
+                          </button>
+                          <button
+                            disabled={exportPageIds.length <= 1}
+                            onClick={() =>
+                              setExportPageIds((prev) =>
+                                prev.length > 1 ? prev.filter((id) => id !== pid) : prev
+                              )
+                            }
+                            className="rounded px-1 text-rose-400 hover:bg-rose-500/20 disabled:opacity-25"
+                            title="Bỏ trang này khi xuất"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 

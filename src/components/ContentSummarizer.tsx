@@ -20,7 +20,12 @@ import {
   analyzeAndSummarize,
   callGeminiDocumentAI,
 } from '../lib/summarizerEngine';
-import { synthesizeVoiceAudio } from '../lib/ttsEngine';
+import {
+  StaticHostTtsError,
+  playExpressiveOnlineBeats,
+  synthesizeVoiceAudio,
+} from '../lib/ttsEngine';
+import { parseExpressiveBeats } from '../lib/speechOptimizer';
 import { downloadBlob } from '../lib/pdfEngine';
 
 interface ContentSummarizerProps {
@@ -146,6 +151,32 @@ export const ContentSummarizer: React.FC<ContentSummarizerProps> = ({
       });
       setSummaryAudio({ url: res.audioUrl, blob: res.audioBlob });
     } catch (err) {
+      if (err instanceof StaticHostTtsError) {
+        const speechText = [
+          `Tóm tắt nội dung tài liệu ${doc.title}.`,
+          summary.executiveSummary,
+          ...summary.keyPoints.slice(0, 4).map((p) => p.text),
+        ].join(' ');
+        const beats = parseExpressiveBeats(speechText).map((b) => ({
+          text: b.text,
+          gender: 'female' as const,
+          rateMultiplier: b.rateMultiplier,
+          pitchDeltaHz: b.pitchDeltaHz,
+          pauseAfterMs: b.pauseAfterMs,
+        }));
+        playExpressiveOnlineBeats({
+          beats,
+          config: {
+            langCode: 'vi',
+            gender: 'female',
+            region: 'north',
+            style: 'natural',
+            speed: 1.12,
+            pitchShift: 0,
+          },
+        });
+        return;
+      }
       setAudioError(
         err instanceof Error ? err.message : 'Không thể tạo âm thanh tóm tắt.'
       );

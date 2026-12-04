@@ -200,11 +200,22 @@ export async function loadPdfToBook(
       const linesText: string[] = [];
       for (const grp of groupedLines) {
         grp.sort((a, b) => a.x - b.x);
-        const lineStr = grp
-          .map((g) => g.str)
-          .join(' ')
-          .replace(/\s+/g, ' ')
-          .trim();
+        // Smart spacing: join tightly-tracked individual characters without bogus spaces (fixes "T H Ư Ơ N G  H I Ệ U")
+        let lineStr = '';
+        for (let k = 0; k < grp.length; k++) {
+          const cur = grp[k];
+          if (k === 0) {
+            lineStr = cur.str;
+          } else {
+            const prev = grp[k - 1];
+            const gap = cur.x - (prev.x + prev.w);
+            const avgFont = (prev.fontSize + cur.fontSize) * 0.5;
+            const bothSingleChar = prev.str.trim().length === 1 && cur.str.trim().length === 1;
+            const tightKerning = gap <= avgFont * (bothSingleChar ? 0.45 : 0.18);
+            lineStr += (tightKerning ? '' : ' ') + cur.str;
+          }
+        }
+        lineStr = lineStr.replace(/\s+/g, ' ').trim();
         if (!lineStr) continue;
         linesText.push(lineStr);
 
